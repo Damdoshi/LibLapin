@@ -15,7 +15,7 @@ bool			network::Descriptor::Declare(void)
     return (false);
   pollfd->fd = fd;
   pollfd->events = POLLIN;
-  if (outqueue.size())
+  if (outqueue.size() || connecting)
     pollfd->events |= POLLOUT;
   return (true);
 }

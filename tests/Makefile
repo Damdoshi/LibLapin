@@ -22,7 +22,8 @@
 
   SRC_DIR	=	../src/
   REPORT	?=	./report/
-  COMPILER	?=	../bcc -L./ -L../
+  LAPIN_ROOT	:=	$(abspath ..)
+  COMPILER	?=	$(LAPIN_ROOT)/bcc
 
   INC_DIR	?=	/usr/include/
 
@@ -58,18 +59,30 @@
   SRC		=	$(wildcard src/*.c)
   NAME		=	$(notdir $(SRC:.c=))
   BINS		=	$(addprefix src/,$(NAME))
+  DEP		=	$(addsuffix .d,$(BINS))
   TRACE		=	$(addsuffix -trace, $(NAME))
 
 #################################################################################
 ## Rules                                                                       ##
 #################################################################################
 
-all:			rmlog $(REPORT)
-src/%:			src/%.c
-			@$(COMPILER) $< -o $@ $(FLAGS)				\
-			 $(HEADER) $(LIB) $(ERRLOG) || echo -n
-			@test -f $@ || $(ECHO) $(RED)  "[XX]" $< $(DEFLT)
-%-trace:		src/%
+.DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
+
+ifndef LAPIN_ARCHIVE
+LAPIN_ARCHIVE := $(LAPIN_ROOT)/liblapin-test.a
+$(LAPIN_ARCHIVE): force_lapin
+			+$(MAKE) -C "$(LAPIN_ROOT)" liblapin-test.a
+endif
+
+all:			$(REPORT)
+build:			$(BINS)
+src/%:			src/%.c $(LAPIN_ARCHIVE) Makefile | rmlog
+			@BUNNY_LAPIN_ARCHIVE="$(abspath $(LAPIN_ARCHIVE))" \
+			 $(COMPILER) $(FLAGS) $(HEADER) -MMD -MP -MF "$@.d.tmp" -MQ "$@" \
+			 "$<" -o "$@" $(LIB) $(ERRLOG)
+			@mv -f "$@.d.tmp" "$@.d"
+%-trace:		src/% | rmlog
 			@$(ECHO) $(BAR) "$<\n" $(BAR) $(FERRLOG)
 			@(./$< 1> /dev/null 2> $@ &&				\
 			 $(ECHO) $(TEAL) "[OK]" $(GREEN)$< $(DEFLT)		\
@@ -94,9 +107,13 @@ rmlog:
 clean:
 			@find . -name "*.gc*" -delete
 			@find . -name "*.info" -delete
-			@$(RM) $(BINS)
+			@$(RM) $(BINS) $(DEP) $(addsuffix .tmp,$(DEP))
 fclean:			clean
 			@$(RM) $(REPORT) $(TRACE) $(LOGFILE)
-re:			fclean all
+re:
+			+$(MAKE) fclean
+			+$(MAKE) all
 
+-include $(DEP)
+.PHONY:			all build clean fclean re rmlog force_lapin
 .PRECIOUS:		$(BINS)

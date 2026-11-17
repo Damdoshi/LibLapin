@@ -16,6 +16,9 @@ bool		network::Peer::AttachDescriptor(Descriptor	&desc,
     return (false);
   if (_info)
     info = *_info;
+  network = desc.network;
+  if (last_message == 0)
+    last_message = bunny_get_time() / 1e9;
   descriptors.insert(&desc);
   protocol = proto;
   return (desc.AttachPeer(*this));

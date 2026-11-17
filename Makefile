@@ -24,10 +24,10 @@
 
   NAME		=	lapin
   PRODSO	=	lib$(NAME).so
-  PRODA		=	/tmp/lib$(NAME).a
+  PRODA		=	lib$(NAME).a
   DBGSO		=	lib$(NAME)-dbg.so
-  DBGA		=	/tmp/lib$(NAME)-dbg.a
-  TSTA		=	/tmp/lib$(NAME)-test.a
+  DBGA		=	lib$(NAME)-dbg.a
+  TSTA		=	lib$(NAME)-test.a
 
   TITLE		=	"LIBLAPIN - BUNNY LIBRARY"
   LAPINOPTS	=	-DBUNNY_COMPILATION					\
@@ -74,15 +74,8 @@
   INSTALL_LIB_DIR =	$(DESTDIR)/usr/lib/
 
   BUILD_TOOLS	=	bcc b++ bcontext
-  BUILD_TOOLS_PATH ?=	$(CURDIR)
 
   UTILS_DIR 	=	misc/programs/utils/
-  UTILS_INCLUDE =	-I$(CURDIR)/include					\
-			-I$(CURDIR)/include/lapin/				\
-			-I$(CURDIR)/include/lapin/deps/				\
-			-I$(CURDIR)/external/include/				\
-			-I/opt/local/include/					\
-			-I/usr/include/opencv4/
 
 #################################################################################
 ## Source                                                                      ##
@@ -94,7 +87,7 @@
 			-I./external/include/					\
 			-I/opt/local/include/					\
 			-I/usr/include/opencv4/
-  SRC		=	$(shell find src/ -name "*.cpp")
+  SRC		:=	$(shell find src/ -name "*.cpp")
 
 #################################################################################
 ## Misc                                                                        ##
@@ -106,6 +99,8 @@
   PRODOBJ	=	$(PRODSRC:.cpp=.o)
   DBGOBJ	=	$(DBGSRC:.cpp=.o)
   TSTOBJ	=	$(TSTSRC:.cpp=.o)
+  OBJ		=	$(PRODOBJ) $(DBGOBJ) $(TSTOBJ)
+  DEP		=	$(OBJ:.o=.d)
 
   RM		=	rm -f
   ECHO		=	/bin/echo -e
@@ -125,79 +120,108 @@
   DBGFLAGS	=	$(COMMON) $(DEBUGOPTS)
   TSTFLAGS	=	$(COMMON) $(TESTOPTS)
 
-all:			erase title $(PRODA) $(DBGA) $(TSTA) # $(DBGSO) $(PRODSO)
-prod:			prepare_logs $(PRODA) # $(PRODSO)
-debug:			prepare_logs $(DBGA) # $(DBGSO)
-tests:			prepare_logs $(TSTA)
-			(cd tests/ && $(MAKE))
-$(PRODSO):		$(PRODOBJ) | prepare_logs
-			@$(SOLINKER) $(PRODSO) $(DEPS) $(PRODOBJ) 2>> $(LOGDIR)/$(PRODSO) && \
-			 $(ECHO) $(TEAL) "[PRD-OK]" $(GREEN) $(PRODSO) $(DEFAULT) ||\
-			 $(ECHO) $(RED)  "[PRD-KO]" $(PRODSO) $(DEFAULT)
-			@find $(LOGDIR)/$(PRODSO) -size 0 -delete || true
-$(PRODA):		$(PRODOBJ) | prepare_logs
-			@$(ALINKER) $(PRODA) $(PRODOBJ) 2>> $(LOGDIR)/$(PRODA) && \
-			 $(ECHO) $(TEAL) "[PRD-OK]" $(GREEN) $(PRODA) $(DEFAULT) || \
-			 $(ECHO) $(RED)  "[PRD-KO]" $(PRODA) $(DEFAULT)
-			@find $(LOGDIR)/$(PRODA) -size 0 -delete || true
-$(DBGSO):		$(DBGOBJ) | prepare_logs
-			@$(SOLINKER) $(DBGSO) $(DEPS) $(DBGOBJ) 2>> $(LOGDIR)/$(DBGSO) &&	\
-			 $(ECHO) $(TEAL) "[DBG-OK]" $(GREEN) $(DBGSO) $(DEFAULT) ||\
-			 $(ECHO) $(RED)  "[DBG-KO]" $(DBGSO) $(DEFAULT)
-			@find $(LOGDIR)/$(DBGSO) -size 0 -delete || true
-$(DBGA):		$(DBGOBJ) | prepare_logs
-			@$(ALINKER) $(DBGA) $(DBGOBJ) 2>> $(LOGDIR)/$(DBGA) &&	\
-			 $(ECHO) $(TEAL) "[DBG-OK]" $(GREEN) $(DBGA) $(DEFAULT) || \
-			 $(ECHO) $(RED)  "[DBG-KO]" $(DBGA) $(DEFAULT)
-			@find $(LOGDIR)/$(DBGA) -size 0 -delete || true
-$(TSTA):		$(TSTOBJ) | prepare_logs
-			@$(ALINKER) $(TSTA) $(TSTOBJ) 2>> $(LOGDIR)/$(TSTA) &&	\
-			 $(ECHO) $(TEAL) "[TST-OK]" $(GREEN) $(TSTA) $(DEFAULT) || \
-			 $(ECHO) $(RED)  "[TST-KO]" $(TSTA) $(DEFAULT)
-			@find $(LOGDIR)/$(TSTA) -size 0 -delete || true
+.DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
+
+# Report a failed command and preserve its exit status for make.
+define build_logged
+	@log="$(LOGDIR)$(subst /,-,$@).log"; \
+	if { $(1); } 2>"$$log"; then \
+	  [ -s "$$log" ] || $(RM) "$$log"; \
+	  $(ECHO) $(TEAL) "[$(2)-OK]" $(GREEN) "$@" $(DEFAULT); \
+	else \
+	  status=$$?; \
+	  $(ECHO) $(RED) "[$(2)-KO]" "$@" $(DEFAULT) >&2; \
+	  cat "$$log" >&2; \
+	  exit $$status; \
+	fi
+endef
+
+define compile
+	$(call build_logged,$(COMPILER) $(1) -MMD -MP -MF "$(@:.o=.d).tmp" \
+	  -MQ "$@" -c "$<" -o "$@" && mv -f "$(@:.o=.d).tmp" "$(@:.o=.d)",$(2))
+endef
+
+all:			title $(PRODA) $(DBGA) $(TSTA) build_utils
+prod:			$(PRODA)
+debug:			$(DBGA)
+tests:			$(TSTA)
+			+$(MAKE) -C tests LAPIN_ARCHIVE="$(abspath $(TSTA))"
+
+$(PRODSO):		$(PRODOBJ)
+$(DBGSO):		$(DBGOBJ)
+$(PRODSO) $(DBGSO):	| prepare_logs
+			$(call build_logged,$(SOLINKER) "$@" $^ $(DEPS),SO)
+
+$(PRODA):		$(PRODOBJ)
+$(DBGA):		$(DBGOBJ)
+$(TSTA):		$(TSTOBJ)
+$(PRODA) $(DBGA) $(TSTA): | prepare_logs
+			$(call build_logged,$(RM) "$@.tmp" && $(ALINKER) "$@.tmp" $^ && mv -f "$@.tmp" "$@",AR)
 
 %.o:			%.cpp | prepare_logs
-			@$(eval TRACE="$(addprefix $(LOGDIR), $(subst /,-, $<))")
-			@$(COMPILER) -c $< -o $@ $(PRODFLAGS)			\
-			 $(HEADER) 2>> $(TRACE) &&				\
-			 $(ECHO) $(TEAL) "[PRD-OK]" $(GREEN) $< $(DEFAULT) ||	\
-			 $(ECHO) $(RED)  "[PRD-KO]" $< $(DEFAULT)
-			@find $(TRACE) -size 0 -delete || true
-%-dbg.o:		%.cpp
-			@$(eval TRACE="$(addprefix $(LOGDIR), $(subst /,-, $<))")
-			@$(COMPILER) -c $(subst -dbg,,$<) -o $@ $(DBGFLAGS)	\
-			 $(HEADER) 2>> $(TRACE) &&				\
-			 $(ECHO) $(TEAL) "[DBG-OK]" $(GREEN) $< $(DEFAULT) ||	\
-			 $(ECHO) $(RED)  "[DBG-KO]" $< $(DEFAULT)
-			@find $(TRACE) -size 0 -delete || true
-%-test.o:		%.cpp
-			@$(eval TRACE="$(addprefix $(LOGDIR), $(subst /,-, $<))")
-			@$(COMPILER) -c $(subst -test,,$<) -o $@ $(TSTFLAGS)	\
-			 $(HEADER) 2>> $(TRACE) &&				\
-			 $(ECHO) $(TEAL) "[TST-OK]" $(GREEN) $< $(DEFAULT) ||	\
-			 $(ECHO) $(RED)  "[TST-KO]" $< $(DEFAULT)
-			@find $(TRACE) -size 0 -delete || true
+			$(call compile,$(PRODFLAGS),PRD)
+%-dbg.o:		%.cpp | prepare_logs
+			$(call compile,$(DBGFLAGS),DBG)
+%-test.o:		%.cpp | prepare_logs
+			$(call compile,$(TSTFLAGS),TST)
+
+# Generate missing dependencies for existing objects without recompiling them.
+# The following make invocation reads the generated files.
+ifneq ($(filter deps,$(MAKECMDGOALS)),)
+ifneq ($(filter-out deps,$(MAKECMDGOALS)),)
+$(error Run 'make deps' separately before building)
+endif
+deps:			$(filter-out $(wildcard $(DEP)),$(patsubst %.o,%.d,$(wildcard $(OBJ))))
+
+define scan_deps
+	$(call build_logged,$(COMPILER) $(1) -MM -MP -MQ "$(@:.d=.o)" \
+	  -MF "$@.tmp" "$<" && mv -f "$@.tmp" "$@",DEP)
+endef
+
+%.d:			%.cpp | prepare_logs
+			$(call scan_deps,$(PRODFLAGS))
+%-dbg.d:		%.cpp | prepare_logs
+			$(call scan_deps,$(DBGFLAGS))
+%-test.d:		%.cpp | prepare_logs
+			$(call scan_deps,$(TSTFLAGS))
+else
+-include $(DEP)
+endif
 
 #################################################################################
 ## Misc                                                                        ##
 #################################################################################
 
 prepare_logs:
-			@mkdir -p $(LOGDIR) $(LOGDIR)/tmp
+			@mkdir -p $(LOGDIR)
 
 title:			prepare_logs
 			@$(ECHO) $(TEAL) $(TITLE) $(DEFAULT)
 clean:
-			@find . -name "*.o" -delete
-			@find . -name "*.gcno" -delete
-			@find . -name "*.gcda" -delete
+			@find src $(wildcard tests misc/programs) -type f \( -name '*.o' -o -name '*.d' \
+			  -o -name '*.d.tmp' -o -name '*.gcno' -o -name '*.gcda' \) -delete
 fclean:			clean erase
-			@$(RM) $(DBGA) $(DBGSO) $(PRODA) $(PRODSO) &&		\
-			 $(ECHO) $(GREEN) "Program deleted!" $(DEFAULT) ||	\
-			 $(ECHO) $(RED) "Error in fclean rule!" $(DEFAULT)
-re:			fclean all
+			@$(RM) $(PRODSO) $(DBGSO) $(PRODA) $(DBGA) $(TSTA) $(addsuffix .tmp,$(PRODA) $(DBGA) $(TSTA))
+re:
+			+$(MAKE) fclean
+			+$(MAKE) all
 erase:
 			@$(RM) -r $(LOGDIR)/*.*
+
+# Build a standalone example with the tools, headers and archive of this tree.
+ifneq ($(filter program,$(MAKECMDGOALS)),)
+ifeq ($(wildcard $(PROGRAM)/Makefile),)
+$(error Use 'make program PROGRAM=misc/programs/toys/<name>')
+endif
+endif
+program:		$(PRODA)
+			+@PATH="$(CURDIR):$$PATH" \
+			 CPATH="$(CURDIR)/include:$(CURDIR)/include/lapin/deps$${CPATH:+:$$CPATH}" \
+			 LIBRARY_PATH="$(CURDIR)$${LIBRARY_PATH:+:$$LIBRARY_PATH}" \
+			 BUNNY_LAPIN_ARCHIVE="$(abspath $(PRODA))" \
+			 $(MAKE) -C "$(PROGRAM)" LIBPATH="-L$(CURDIR) -L$$HOME/.froot/lib/ -L/usr/local/lib/"
+
 utils:			build_utils
 build_utils:		$(PRODA) | prepare_logs
 			@if [ -d "$(UTILS_DIR)" ]; then				\
@@ -208,10 +232,8 @@ build_utils:		$(PRODA) | prepare_logs
 			    utility="$${directory##*/}";			\
 			    trace="$(LOGDIR)utils-$$utility.log";		\
 			    $(RM) "$$trace";					\
-			    if PATH="$(BUILD_TOOLS_PATH):$$PATH"			\
-			       LD_LIBRARY_PATH="/tmp:$$LD_LIBRARY_PATH"		\
-			       $(MAKE) --silent -C "$$directory"			\
-			       LIBPATH="-L/tmp" INCLUDE="$(UTILS_INCLUDE)"		\
+			    if $(MAKE) --silent -C "$$directory"			\
+			       LAPIN_ARCHIVE="$(abspath $(PRODA))" LIBPATH="$(LIBPATH)"			\
 			       >/dev/null 2>"$$trace"; then			\
 			      if [ -s "$$trace" ]; then				\
 			        $(ECHO) $(PINK) "[UTL-WARN]" $(GREEN) "$$utility" \
@@ -234,9 +256,8 @@ install_build_tools:
 			@install -m 755 $(BUILD_TOOLS) "$(INSTALL_BIN_DIR)"
 			@$(ECHO) $(TEAL) "[TOOLS-OK]" $(GREEN) $(BUILD_TOOLS) $(DEFAULT)
 
-install_utils:		install_build_tools $(PRODA)
-			+@$(MAKE) build_utils					\
-			 BUILD_TOOLS_PATH="$(abspath $(INSTALL_BIN_DIR)):$(CURDIR)"
+install_utils:		build_utils
+			+@$(MAKE) install_build_tools
 			@set -e; if [ -d "$(UTILS_DIR)" ]; then			\
 			  for makefile in "$(UTILS_DIR)"*/Makefile; do	\
 			    [ -f "$$makefile" ] || continue;			\
@@ -266,12 +287,13 @@ install_headers:	install_tools
 			 -o -type f -exec chmod 644 {} +
 			@$(ECHO) $(TEAL) "[HDR-OK]" $(GREEN) "LibLapin headers" $(DEFAULT)
 
-install_debug:		install_headers debug
+install_debug:		debug build_utils
+			+@$(MAKE) install_headers
 			@mkdir -p "$(INSTALL_LIB_DIR)"
 			@install -m 644 "$(DBGA)" "$(INSTALL_LIB_DIR)"
 			@$(ECHO) $(TEAL) "[DBG-OK]" $(GREEN) "$(notdir $(DBGA))" $(DEFAULT)
 
-install_main:		all install_debug
+install_main:		install_debug
 			@mkdir -p "$(INSTALL_LIB_DIR)"
 			@install -m 644 "$(PRODA)" "$(INSTALL_LIB_DIR)"
 			@$(ECHO) $(TEAL) "[PRD-OK]" $(GREEN) "$(notdir $(PRODA))" $(DEFAULT)
@@ -279,10 +301,11 @@ install_main:		all install_debug
 install_arduino_tools:
 			@sh misc/arduino/install.sh "$(DESTDIR)"
 
-install:		install_main install_arduino_tools
+install:		install_main
+			+@$(MAKE) install_arduino_tools
 			@$(ECHO) $(TEAL) "[INSTALL-OK]" $(GREEN) "LibLapin" $(DEFAULT)
 
 package:
 			dpkg-buildpackage -us -uc
 .POSIX:
-.PHONY:			tests prepare_logs title erase install install_build_tools install_utils install_tools install_headers install_debug install_main install_package build_utils utils install_arduino_tools
+.PHONY:			all prod debug deps tests clean fclean re prepare_logs title erase program install install_build_tools install_utils install_tools install_headers install_debug install_main install_package build_utils utils install_arduino_tools

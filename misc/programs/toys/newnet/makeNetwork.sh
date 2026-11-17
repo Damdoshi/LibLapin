@@ -1,5 +1,4 @@
-cd ../../../../
-make -j4
-sudo make install
-cd -
-make re
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+exec make -j4 re

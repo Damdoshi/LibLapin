@@ -11,12 +11,11 @@
 #include	"private/network/network.hpp"
 #include	"private/network/reliable_udp.hpp"
 
-bool		network::Descriptor::SetMessage(const char	*data,
-						size_t		len,
-						const Info	&info,
-						const ProtoSpec &specs,
-						t_bunny_written wt,
-						void		*wtdata)
+bool network::Descriptor::SetMessage(const char *data, size_t len,
+                                     const Info &info, const ProtoSpec &specs,
+                                     t_bunny_written wt, void *wtdata,
+                                     t_bunny_write_status_callback status, void *statusdata,
+                                     size_t charge, double queued_at)
 {
   if (len > specs.size && specs.size != 0)
     return (false);
@@ -33,15 +32,20 @@ bool		network::Descriptor::SetMessage(const char	*data,
 	Peer &peer = it->second;
 	if (peer.rudp_pending.size() >= RUDP_SEND_WINDOW)
 	  return (false);
+        for (const auto &old : peer.rudp_pending)
+          if ((uint32_t)(peer.rudp_next_sequence - old.first) >= RUDP_DELIVERED_HISTORY)
+            return false;
 	const uint32_t sequence = peer.rudp_next_sequence++;
 	const size_t total = sizeof(ReliableUdpHeader) + len;
 	Peer::ReliableUdpPending pending;
 
 	pending.sequence = sequence;
 	pending.packet.resize(total);
-	pending.first_send = bunny_get_time() / 1e9;
-	pending.last_send = pending.first_send;
-	pending.attempts = 1;
+        pending.queued_at = queued_at;
+        pending.queued = true;
+        pending.status = status;
+        pending.statusdata = statusdata;
+        pending.charge = charge;
 	pending.wt = wt;
 	pending.wtdata = wtdata;
 
@@ -57,10 +61,14 @@ bool		network::Descriptor::SetMessage(const char	*data,
 	if (len)
 	  memcpy(&pending.packet[sizeof(ReliableUdpHeader)], data, len);
 
-	outqueue.emplace_back(info, pending.packet.data(), pending.packet.size(), nullptr, nullptr);
-	peer.rudp_pending[sequence] = std::move(pending);
+        peer.rudp_pending.emplace(sequence, std::move(pending));
+        try
+          { outqueue.emplace_back(info, peer.rudp_pending.at(sequence).packet.data(), total, nullptr, nullptr); }
+        catch (...) { peer.rudp_pending.erase(sequence); throw; }
+        outqueue.back().reliable_data = true;
+        outqueue.back().sequence = sequence;
       }
-    else if (specs.protocol == BP_UDP_IMMEDIATE)
+    else if (specs.protocol == BP_UDP_IMMEDIATE || specs.protocol == BP_TCP_IMMEDIATE)
       outqueue.emplace_back(info, data, len, wt, wtdata);
     else if (specs.protocol == BP_TCP_FIXED_SIZE)
       {
@@ -92,6 +100,12 @@ bool		network::Descriptor::SetMessage(const char	*data,
 	if (len)
 	  memcpy(outqueue.back().data, data, len);
 	memcpy(&outqueue.back().data[len], &specs.terminator, sizeof(specs.terminator));
+      }
+    if (specs.protocol != BP_UDP_RELIABLE)
+      {
+        outqueue.back().status = status;
+        outqueue.back().statusdata = statusdata;
+        outqueue.back().charge = charge;
       }
     pollfd->events |= POLLOUT;
   } catch (...) {

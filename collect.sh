@@ -24,6 +24,6 @@
 
   find misc/docs/website/ -type f -print0
 
-  echo bcc b++ bcontext
+  printf '%s\0' bcc b++ bcontext
 } | tar --null -czf lapin_sources.tar.gz --files-from=-
 

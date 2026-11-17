@@ -10,7 +10,7 @@ t_bunny_my_hash		gl_bunny_my_hash;
 static uint64_t		multiplier(const void			*ptr,
 				   size_t			len)
 {
-  int64_t		hashout;
+  uint64_t		hashout;
   uint8_t		*data;
   size_t		i;
 
@@ -24,7 +24,7 @@ static uint64_t		multiplier(const void			*ptr,
 static uint64_t		fnv(const void				*ptr,
 			    size_t				len)
 {
-  int64_t		hashout;
+  uint64_t		hashout;
   uint8_t		*data;
   size_t		i;
 
@@ -41,7 +41,7 @@ static uint64_t		fnv(const void				*ptr,
 static uint64_t		fnva(const void				*ptr,
 			     size_t				len)
 {
-  int64_t		hashout;
+  uint64_t		hashout;
   uint8_t		*data;
   size_t		i;
 

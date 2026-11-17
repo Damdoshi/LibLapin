@@ -14,6 +14,7 @@
 # include		<map>
 # include		"descriptor.hpp"
 # include		"peer.hpp"
+# include		"group.hpp"
 
 class			Network
 {
@@ -32,6 +33,44 @@ protected:
   struct pollfd		pollfd[FD_SETSIZE];
   // Plus grand index dans pollfd/descriptors a avoir été utilisé
   size_t		nbr;
+  size_t			outgoing_bytes = 0;
+  size_t			outgoing_messages = 0;
+  bool				destroying = false;
+  std::list<network::WriteNotification>
+				notifications;
+  std::map<t_bunny_group_id, network::Group>
+				groups;
+  std::map<t_bunny_participant_id, Info>
+				participants;
+  std::list<network::GroupDelivery>
+				group_deliveries;
+  uint64_t			next_participant = 1,
+				next_group = 1,
+				next_group_request = 1,
+				next_group_message = 1;
+  t_bunny_group_response	group_response = nullptr;
+  void				*group_response_data = nullptr;
+
+  bool				GroupReport(const t_bunny_group_result &,
+					    bool,
+					    t_bunny_hash_algorithm,
+					    t_bunny_ciphering);
+  void				GroupObserve(const t_bunny_group_result &);
+  static void			GroupProgress(t_bunny_network_info,
+					      t_bunny_write_status,
+					      int,
+					      void *);
+
+  void				Notify
+    (const Info				&info,
+     t_bunny_write_status		status,
+     int				error,
+     t_bunny_write_status_callback	callback,
+     void				*user_data);
+  void				NotifyWritten(const Info	&info,
+					      t_bunny_written	callback,
+					      void		*user_data);
+  void				DispatchNotifications(void);
 
   void			MoveWriteRequest(void);
 
@@ -62,7 +101,9 @@ public:
 				   const char		*data,
 				   size_t		len,
 				   t_bunny_written	wt = NULL,
-				   void			*wtdata = NULL);
+				   void			*wtdata = NULL,
+				   t_bunny_write_status_callback status = NULL,
+				   void			*statusdata = NULL);
   template <typename T>
   bool			SetMessage(Info			info,
 				   T const		&r,
@@ -70,6 +111,44 @@ public:
 				   void			*wtdata = NULL)
   {
     return (SetMessage(info, (const char*)&r, sizeof(r), wt, wtdata));
+  }
+
+  bool				SetLimits(const Info			&info,
+					  const t_bunny_network_limits	&limits);
+
+  t_bunny_identity		*BindIdentity(const Info		&,
+					      const t_bunny_identity	&);
+  t_bunny_identity		*GetIdentity(const Info &);
+  bool				UnbindIdentity(const Info &);
+  t_bunny_participant_id	GetParticipant(const Info &) const;
+  t_bunny_group_id		CreateGroup(bool);
+  bool				DestroyGroup(t_bunny_group_id);
+  bool				SetGroupMember(t_bunny_group_id,
+					       t_bunny_participant_id,
+					       unsigned);
+  void				SetGroupResponse(t_bunny_group_response	callback,
+						 void			*data)
+  {
+    group_response = callback;
+    group_response_data = data;
+  }
+
+  uint64_t			NextGroupRequest(void);
+  t_bunny_standard_command_handling RelayGroup
+    (t_bunny_identity		*,
+     t_bunny_standard_command	*,
+     size_t,
+     bool,
+     t_bunny_hash_algorithm,
+     t_bunny_ciphering);
+
+  // Also used by the transport on failure/closure, before an address is reused.
+  void				ForgetGroupParticipant(t_bunny_participant_id	participant)
+  {
+    participants.erase(participant);
+    if (participant)
+      for (auto &entry : groups)
+	entry.second.members.erase(participant);
   }
 
   // Récupérer un message en attente

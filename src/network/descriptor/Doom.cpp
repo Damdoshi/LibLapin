@@ -12,11 +12,17 @@
 void			Network::Descriptor::Doom(void)
 {
   doomed = true;
+  bool pending = false;
+  for (auto *peer : associated_peers)
+    {
+      peer->doomed = true;
+      pending = pending || peer->queued_messages != 0;
+    }
   if (pollfd != NULL)
     {
-      pollfd->events &= ~POLLIN;
-      if (outqueue.empty())
-	pollfd->events &= ~POLLOUT;
+      // RUDP must keep reading ACKs while accepted writes are draining.
+      if (!pending || listening) pollfd->events &= ~POLLIN;
+      if (outqueue.empty() && !connecting) pollfd->events &= ~POLLOUT;
     }
 }
 

@@ -17,7 +17,7 @@ network::Info		Network::Open(network::ProtoSpec const	&spec,
   size_t		i;
 
   for (i = 0; i < descriptors.size(); ++i)
-    if (!descriptors[i])
+    if (!descriptors[i].active && descriptors[i].inqueue.empty())
       {
 	if (!(inf = descriptors[i].Open(spec, port, ip)))
 	  goto Failure;
@@ -27,7 +27,7 @@ network::Info		Network::Open(network::ProtoSpec const	&spec,
 	    auto it = peers.find(inf);
 
 	    if (it == peers.end())
-	      it = peers.emplace(inf, Peer{}).first;
+	      it = peers.try_emplace(inf).first;
 	    if (it->second.AttachDescriptor(descriptors[i], descriptors[i].protocol, &inf) == false)
 	      {
 		peers.erase(it);
@@ -40,6 +40,8 @@ network::Info		Network::Open(network::ProtoSpec const	&spec,
 	  goto Detach;
 	if (i == nbr)
 	  nbr++;
+        if (!ip.empty() && istcp(spec.protocol) && !descriptors[i].connecting)
+          descriptors[i].inqueue.emplace_back(inf, true);
 	return (inf);
       }
   return (Info{});

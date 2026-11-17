@@ -30,12 +30,12 @@ network::Info		network::Descriptor::Accept(size_t			&cursize,
   size_t		i;
 
   for (i = 0; i < network->descriptors.size(); ++i)
-    if (!network->descriptors[i])
+    if (!network->descriptors[i].active && network->descriptors[i].inqueue.empty())
       {
 	network::Info	tmpInfo(_sockaddr, _socklen);
 
 	if (!(inf = network->descriptors[i].Open(protocol, nfd, tmpInfo)))
-	  goto Failure;
+          { close(nfd); goto Failure; }
 	if (network->peers[inf].AttachDescriptor(network->descriptors[i], protocol, &inf) == false)
 	  goto Close;
 	tmp = cursize;

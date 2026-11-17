@@ -137,6 +137,7 @@ int main(void)
   bunny_set_message_response(handle_message);
   atexit(close_network);
 
+  clt_id.auth_side = BAS_CLIENT;
   clt_id.info = client;
 
   assert(bunny_network_write(client, &request, sizeof(request)));

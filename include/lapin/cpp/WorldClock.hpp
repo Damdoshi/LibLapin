@@ -9,6 +9,9 @@
 #  error		You cannot include this file directly.
 # endif
 # include		<sys/types.h>
+# include		<cstdint>
+# include		<cstddef>
+# include		<climits>
 # include		"base.hpp"
 
 /**
@@ -81,6 +84,48 @@ namespace		hbs
   {
     Tick		tick;
     Tick		greatest_tick;
+    // Intrusive observers are notified only on rewinds, never on normal ticks.
+    // Each Frame remembers the earliest unobserved rewind in constant space.
+    template <typename, size_t> friend class Frame;
+    struct			Observer
+    {
+      const WorldClock		*clock = nullptr;
+      Observer			*previous = nullptr;
+      Observer			*next = nullptr;
+      Tick			floor = 0;
+      bool			pending = false;
+    };
+    mutable Observer		*observers = nullptr;
+
+    void			Attach(Observer		&observer) const
+    {
+      observer.clock = this;
+      observer.next = observers;
+      if (observers)
+	observers->previous = &observer;
+      observers = &observer;
+    }
+
+    void			Detach(Observer		&observer) const
+    {
+      if (observer.previous)
+	observer.previous->next = observer.next;
+      else
+	observers = observer.next;
+      if (observer.next)
+	observer.next->previous = observer.previous;
+      observer.clock = nullptr;
+    }
+
+    void			Rewind(Tick		target)
+    {
+      for (Observer *observer = observers; observer; observer = observer->next)
+        {
+          if (!observer->pending || target < observer->floor)
+	    observer->floor = target;
+          observer->pending = true;
+        }
+    }
 
   public:
 /**
@@ -130,7 +175,10 @@ namespace		hbs
     WorldClock		&operator=(Tick	t)
     {
       if (t < tick)
-	tick = t;
+        {
+          Rewind(t);
+          tick = t;
+        }
       else if (t > tick)
 	{
 	  tick = t;
@@ -162,8 +210,8 @@ namespace		hbs
     int			operator<=>(Tick	t) const
     {
       if (tick < t)
-	return (-(t - tick));
-      return (tick - t);
+        return t - tick > INT_MAX ? -INT_MAX : -(int)(t - tick);
+      return tick - t > INT_MAX ? INT_MAX : (int)(tick - t);
     }
 
 /**
@@ -292,6 +340,7 @@ namespace		hbs
  */
     void		Reset(void)
     {
+      Rewind(0);
       tick = greatest_tick = 0;
     }
 /**
@@ -329,8 +378,18 @@ namespace		hbs
  * @doc-lang fr
  * @brief Détruit une horloge de monde.
  */
+    WorldClock(const WorldClock &other)
+      : tick(other.tick), greatest_tick(other.greatest_tick) {}
+    WorldClock &operator=(const WorldClock &other)
+    {
+      *this = other.tick;
+      if (other.greatest_tick > greatest_tick) greatest_tick = other.greatest_tick;
+      return *this;
+    }
     ~WorldClock(void)
-    {}
+    {
+      while (observers) Detach(*observers);
+    }
   };
 }
 

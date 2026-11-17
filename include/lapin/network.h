@@ -209,6 +209,15 @@ typedef struct			s_bunny_communication
   int				errno_code;
 }				t_bunny_communication;
 
+/* Headless/manual event loop. poll waits at most timeout milliseconds; inbox
+** counts pending events. read transfers ownership of data (free with bunny_free)
+** and returns BCT_NOTHING when empty. Use on the same thread as the other APIs.
+*/
+double				bunny_network_poll(double		timeout);
+t_bunny_communication		bunny_network_read(void);
+int				bunny_network_inbox(void);
+int				bunny_network_outbox(void);
+
 
 /**
  * @doc
@@ -259,7 +268,7 @@ t_bunny_network_info		bunny_network_open(t_bunny_protocol	pcol,
 						   uint16_t		port,
 						   const char		*ip);
 bool				bunny_network_doom(t_bunny_network_info	a);
-bool				bunny_network_close(t_bunny_network_info a);
+bool				bunny_network_close(t_bunny_network_info	a);
 
 int				bunny_network_dump(int			fd);
 
@@ -288,6 +297,46 @@ int				bunny_network_dump(int			fd);
  */
 typedef void			(*t_bunny_written)(t_bunny_network_info	a,
 						   void			*wtdata);
+
+/* Optional per-request progress notifications, dispatched by network_poll.
+** QUEUED means ownership of a copy, SENT means accepted by the kernel,
+** ACKNOWLEDGED is RUDP transport reception, FAILED is terminal.
+** The legacy written callback keeps its meaning: ACK in RUDP, SENT otherwise.
+*/
+typedef enum			e_bunny_write_status
+  {
+    BWS_QUEUED,
+    BWS_SENT,
+    BWS_ACKNOWLEDGED,
+    BWS_FAILED
+  }				t_bunny_write_status;
+typedef void			(*t_bunny_write_status_callback)
+  (t_bunny_network_info,
+   t_bunny_write_status,
+   int				errno_code,
+   void				*user_data);
+
+typedef struct			s_bunny_network_limits
+{
+  size_t			queue_messages;
+  size_t			queue_bytes;
+  size_t			bytes_per_second;
+  size_t			burst_bytes;
+}				t_bunny_network_limits;
+
+/* All fields must be positive. Applies to this endpoint and its current peers.
+** Defaults per peer: 1024 requests, 4 MiB, 256 KiB/s, 4096-byte burst.
+** There is also a global ceiling of 8192 requests / 16 MiB.
+*/
+bool				bunny_network_set_limits
+  (t_bunny_network_info,
+   const t_bunny_network_limits	*limits);
+bool				bunny_network_write_status
+  (t_bunny_network_info,
+   const void			*,
+   size_t,
+   t_bunny_write_status_callback,
+   void				*user_data);
 
 bool				bunny_network_writec(t_bunny_network_info a,
 						     const void		*data,
@@ -400,6 +449,23 @@ typedef enum			e_bunny_identity_status
  */
 # define			IDENTITY_SECRET_SIZE			64
 
+/* Local side running bunny_handle_standard_command. A zero-initialized
+** identity is a server-side account; a client must set auth_side explicitly.
+** This is independent from player/group permissions.
+*/
+typedef enum			e_bunny_authentication_side
+  {
+    BAS_SERVER			= 0,
+    BAS_CLIENT			= 1
+  }				t_bunny_authentication_side;
+
+typedef enum			e_bunny_authentication_phase
+  {
+    BAP_IDLE			= 0,
+    BAP_WAIT_RESPONSE,
+    BAP_WAIT_RESULT
+  }				t_bunny_authentication_phase;
+
 /**
  * @doc
  * @doc-symbol t_bunny_identity
@@ -419,7 +485,11 @@ typedef enum			e_bunny_identity_status
  * @field info Network endpoint associated with the identity.
  * @field usual_delay Estimated one-way communication delay.
  * @field estimated_clock_difference Estimated difference between local and remote clocks.
- * @field last_exchange Date of the last exchange.
+ * @field last_exchange Date of the last accepted exchange.
+ * @field auth_side Local handler side; defaults to BAS_SERVER. Clients must set BAS_CLIENT.
+ * @field auth_phase Pending challenge phase, managed by the handler.
+ * @field auth_started_at Monotonic start time of the pending challenge phase.
+ * @field auth_timeout Pending challenge deadline in seconds; zero selects ten seconds.
  * @see gl_bunny_identity, bunny_resolve_identity
  *
  * @doc-lang fr
@@ -431,7 +501,11 @@ typedef enum			e_bunny_identity_status
  * @field info Extrémité réseau associée à l'identité.
  * @field usual_delay Délai de communication aller estimé.
  * @field estimated_clock_difference Différence estimée entre horloges locale et distante.
- * @field last_exchange Date du dernier échange.
+ * @field last_exchange Date du dernier échange accepté.
+ * @field auth_side Côté local du gestionnaire ; BAS_SERVER par défaut. Un client doit choisir BAS_CLIENT.
+ * @field auth_phase Phase de défi en attente, gérée par le gestionnaire.
+ * @field auth_started_at Date monotone de début de la phase de défi.
+ * @field auth_timeout Délai du défi en secondes ; zéro sélectionne dix secondes.
  * @see gl_bunny_identity, bunny_resolve_identity
  */
 typedef struct			s_bunny_identity
@@ -444,6 +518,10 @@ typedef struct			s_bunny_identity
   double			usual_delay; // Last Back and forth / 2 delay
   double			estimated_clock_difference;
   double			last_exchange; // Last exchange date
+  t_bunny_authentication_side	auth_side;
+  t_bunny_authentication_phase	auth_phase; // Managed by the command handler.
+  double			auth_started_at;
+  double			auth_timeout; // Seconds; zero uses a 10-second pending-proof deadline.
 }				t_bunny_identity;
 
 // Currently connected users
@@ -494,6 +572,9 @@ t_bunny_identity		*bunny_resolve_identity
  * @value BSCT_CHALLENGE Challenge payload.
  * @value BSCT_CHALLENGE_RESPONSE Response to a challenge.
  * @value BSCT_CHALLENGE_RESULT Result of a challenge response.
+ * @value BSCT_GROUP_SEND Authenticated client request to relay a payload to its group.
+ * @value BSCT_GROUP_MESSAGE Server delivery carrying canonical sender and message IDs.
+ * @value BSCT_GROUP_RESULT Queue acceptance, rejection or destination failure report.
  * @value BSCT_LAST_STANDARD_COMMAND First value available for user-defined command extensions.
  * @see t_bunny_standard_command, bunny_handle_standard_command
  *
@@ -505,6 +586,9 @@ t_bunny_identity		*bunny_resolve_identity
  * @value BSCT_CHALLENGE Charge utile de défi.
  * @value BSCT_CHALLENGE_RESPONSE Réponse à un défi.
  * @value BSCT_CHALLENGE_RESULT Résultat d'une réponse de défi.
+ * @value BSCT_GROUP_SEND Demande d'un client authentifié de relayer vers son groupe.
+ * @value BSCT_GROUP_MESSAGE Livraison serveur avec origine et identifiant commun du message.
+ * @value BSCT_GROUP_RESULT Acceptation en file, refus ou échec vers un destinataire.
  * @value BSCT_LAST_STANDARD_COMMAND Première valeur disponible pour les extensions de commandes utilisateur.
  * @see t_bunny_standard_command, bunny_handle_standard_command
  */
@@ -516,8 +600,13 @@ typedef enum			s_bunny_standard_command_type
     BSCT_CHALLENGE,
     BSCT_CHALLENGE_RESPONSE,
     BSCT_CHALLENGE_RESULT,
-    BSCT_LAST_STANDARD_COMMAND
-    // To be freely extended, starting by number BCST_LAST_STANDARD_COMMAND
+    BSCT_LAST_STANDARD_COMMAND,
+    // Keep the existing application command base (6) stable. The top 256
+    // command values are reserved for standard protocol extensions.
+    BSCT_GROUP_SEND		= 0x7fffff00,
+    BSCT_GROUP_MESSAGE,
+    BSCT_GROUP_RESULT
+    // Application extensions: BSCT_LAST_STANDARD_COMMAND <= id < BSCT_GROUP_SEND.
   }				t_bunny_standard_command_type;
 
 
@@ -688,7 +777,7 @@ typedef struct			s_bunny_challenge_response_command
 typedef struct			s_bunny_challenge_result_command
 {
   uint8_t			ciphered:1; // 0
-  uint32_t			command:31; // BSCT_CHALLENGE_RESPONSE
+  uint32_t			command:31; // BSCT_CHALLENGE_RESULT
   float				declared_sending_date;
   uint8_t			result;
 }				t_bunny_challenge_result_command;
@@ -834,5 +923,116 @@ bool				bunny_cipher_standard_command
    t_bunny_hash_algorithm	hash,
    t_bunny_ciphering		ciphering
    );
+
+/* Authenticated group relay. All administration below is local to the server.
+** Bind copies a preloaded account into this connection and starts it awaiting
+** authentication. Use the returned identity with the existing command handler.
+** Pointers returned by bind/get are borrowed until unbind or peer closure.
+** No group command creates an account or grants membership remotely.
+*/
+typedef uint64_t		t_bunny_participant_id;
+typedef uint64_t		t_bunny_group_id;
+
+# define			BUNNY_NETWORK_GROUP_MAX_PAYLOAD		1024
+# define			BUNNY_NETWORK_GROUP_MAX_PACKET_SIZE	(56 + BUNNY_NETWORK_GROUP_MAX_PAYLOAD)
+# define			BUNNY_NETWORK_MAX_GROUPS			128
+# define			BUNNY_NETWORK_MAX_GROUP_MEMBERS		256
+
+typedef enum			e_bunny_group_right
+  {
+    BGR_SEND			= 1,
+    BGR_RECEIVE			= 2
+  }				t_bunny_group_right;
+
+typedef enum			e_bunny_group_status
+  {
+    BGS_ACCEPTED		= 0, /* Server processed request; queued is not a receipt ACK. */
+    BGS_REJECTED		= 1, /* No delivery was attempted. */
+    BGS_DELIVERY_FAILED		= 2, /* One destination failed immediately or later. */
+    BGS_REPORT_FAILED		= 3, /* Server callback only: a result could not be sent. */
+    BGS_QUEUED			= 4, /* Server callback only: one recipient accepted in queue. */
+    BGS_SENT			= 5, /* Server callback only: one complete send. */
+    BGS_ACKNOWLEDGED		= 6  /* Server callback only: recipient transport RUDP ACK. */
+  }				t_bunny_group_status;
+
+/* Decoded local views, never memcpy these structures onto the wire. */
+typedef struct			s_bunny_group_message
+{
+  t_bunny_group_id		group;
+  t_bunny_participant_id	sender;
+  uint64_t			request;
+  uint64_t			message;
+  const void			*data; /* Borrowed from the handled packet. */
+  size_t			size;
+}				t_bunny_group_message;
+
+typedef struct			s_bunny_group_result
+{
+  t_bunny_group_id		group;
+  t_bunny_participant_id	sender;
+  t_bunny_participant_id		recipient; /* Nonzero for a destination failure. */
+  uint64_t			request;
+  uint64_t			message;
+  t_bunny_group_status		status;
+  int				errno_code;
+  uint32_t			recipients;
+  uint32_t			queued;
+}				t_bunny_group_result;
+
+/* Server-side result observer, including failures that cannot reach the origin.
+** May administer groups or close peers; must not throw. data is borrowed only
+** during the callback. Wire results are returned as BSCH_TO_BE_DONE to clients.
+*/
+typedef void			(*t_bunny_group_response)
+  (const t_bunny_group_result	*result,
+   void				*data);
+
+t_bunny_identity		*bunny_network_bind_identity
+  (t_bunny_network_info		peer,
+   const t_bunny_identity	*account);
+t_bunny_identity		*bunny_network_get_identity(t_bunny_network_info	peer);
+bool				bunny_network_unbind_identity(t_bunny_network_info	peer);
+t_bunny_participant_id		bunny_network_get_participant(t_bunny_network_info	peer);
+
+/* IDs are nonzero and are never reused during this network manager's lifetime.
+** echo_sender includes the origin only when it also has BGR_RECEIVE.
+** rights==0 removes a member; other values combine BGR_SEND and BGR_RECEIVE.
+*/
+t_bunny_group_id		bunny_network_group_create(bool			echo_sender);
+bool				bunny_network_group_destroy(t_bunny_group_id	group);
+bool				bunny_network_group_set_member
+  (t_bunny_group_id		group,
+   t_bunny_participant_id	participant,
+   unsigned			rights);
+void				bunny_network_set_group_response
+  (t_bunny_group_response	response,
+   void				*data);
+
+/* Client side. Returns a nonzero request ID when locally queued, zero/errno on
+** failure. Requires a confirmed BAS_CLIENT identity. The server chooses all
+** recipients. Its result reports queue acceptance; later delivery may fail.
+** ciphered applies to the relay body on every link with each peer's own secret.
+** All members must use the same selected hash/cipher algorithms in their handler.
+*/
+uint64_t			bunny_network_group_write
+  (t_bunny_identity		*identity,
+   t_bunny_group_id		group,
+   const void			*data,
+   size_t			size,
+   bool				ciphered,
+   t_bunny_hash_algorithm	hash,
+   t_bunny_ciphering		ciphering);
+
+/* Call after bunny_handle_standard_command returned BSCH_TO_BE_DONE. These
+** helpers accept only the matching decoded group command and check its layout.
+*/
+bool				bunny_network_group_read
+  (const t_bunny_standard_command *command,
+   size_t			size,
+   t_bunny_group_message	*message);
+bool				bunny_network_group_read_result
+  (const t_bunny_standard_command *command,
+   size_t			size,
+   t_bunny_group_result		*result);
 
 #endif	/*			__LAPIN_NETWORK_H__			*/

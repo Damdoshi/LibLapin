@@ -12,6 +12,9 @@ bool		network::Peer::PopWriteRequest(void)
 {
   if (outqueue.empty())
     return (false);
+  const auto &request = outqueue.front();
+  network->Notify(info, BWS_FAILED, ECANCELED, request.status, request.statusdata);
+  Finish(request.charge);
   outqueue.pop_front();
   return (true);
 }

@@ -69,6 +69,18 @@ then
   exec "$COMPILER" "-std=$STANDARD" "$@"
 fi
 
+# In-tree builds provide the exact archive built with their headers.
+LAPIN_LIBRARY="-llapin${DEBUG}"
+if [[ -n "${BUNNY_LAPIN_ARCHIVE:-}" ]]
+then
+  LAPIN_LIBRARY=$BUNNY_LAPIN_ARCHIVE
+  if [[ ! -f "$LAPIN_LIBRARY" ]]
+  then
+    echo "$PROGRAM: LibLapin archive not found: $LAPIN_LIBRARY" >&2
+    exit 1
+  fi
+fi
+
 SFML_MODULES=(graphics audio window system)
 
 probe_sfml()
@@ -250,7 +262,7 @@ then
 fi
 
 exec "$COMPILER" "-std=$STANDARD" "${SFML_COMPILE_OPTIONS[@]}" "$@" \
-  "-llapin${DEBUG}" -lao \
+  "$LAPIN_LIBRARY" -lao \
   "${SFML_PKG_PREFIX[@]}" "${SFML_LIBRARIES[@]}" "${SFML_DEPENDENCIES[@]}" \
   -lGL -lGLU -lX11 -lXrandr -lXcursor -lXi -lXext \
   -lopencv_imgproc -lopencv_objdetect -lopencv_highgui -lopencv_video \

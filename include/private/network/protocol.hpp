@@ -20,6 +20,8 @@ namespace		network
     char		terminator = '\0';
     int			timeout = 3000;
     bool		resend = true;
+    t_bunny_network_limits
+			limits = {1024, 4 * 1024 * 1024, 256 * 1024, 4096};
 
     ProtoSpec		&operator=(const ProtoSpec	&proto) = default;
 

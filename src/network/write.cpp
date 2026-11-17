@@ -53,3 +53,15 @@ bool		bunny_network_writec(t_bunny_network_info	info,
 	  );
 }
 
+
+bool bunny_network_write_status(t_bunny_network_info info, const void *data, size_t size,
+                                 t_bunny_write_status_callback status, void *user_data)
+{
+  return gl_network.SetMessage(*(network::Info*)&info, (const char*)data, size,
+                                NULL, NULL, status, user_data);
+}
+bool bunny_network_set_limits(t_bunny_network_info info, const t_bunny_network_limits *limits)
+{
+  if (limits == NULL) { errno = EINVAL; return false; }
+  return gl_network.SetLimits(*(network::Info*)&info, *limits);
+}

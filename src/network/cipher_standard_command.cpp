@@ -3,8 +3,8 @@
 //
 // Bibliotheque Lapin
 
-#include		"lapin_private.h"
-
+#include "lapin_private.h"
+#include "private/network/authentication.hpp"
 
 /**
  * @doc
@@ -38,38 +38,56 @@
  * @return-failure Renvoie false en cas d'erreur.
  * @see t_bunny_standard_command, bunny_handle_standard_command
  */
-bool			bunny_cipher_standard_command
-  (t_bunny_identity		*id, // Server side, the target. Client side: me
-   t_bunny_standard_command	*cmd,
-   size_t			cmd_size,
-   t_bunny_hash_algorithm	hash,
-   t_bunny_ciphering		ciphering
-   )
+bool		bunny_cipher_standard_command(t_bunny_identity			*identity,
+					      t_bunny_standard_command		*command,
+					      size_t				size,
+					      t_bunny_hash_algorithm		hash,
+					      t_bunny_ciphering			ciphering)
 {
-  if (cmd->command < BSCT_LAST_STANDARD_COMMAND)
-    return (true);
-  size_t			offset = (size_t)&cmd->mask_source[sizeof(cmd->mask_source)] - (size_t)cmd;
-  void				*data = &((char*)cmd)[offset];
-  char				*mask;
-  struct {
-    int32_t			length;
-    char			tmp[sizeof(id->secret) + sizeof(cmd->mask_source)];
-  }				key;
-
-  if (cmd_size < offset)
-    return (true);
-  cmd_size -= offset;
-  cmd->ciphered = true;
-  if ((mask = (char*)malloc(cmd_size)) == NULL)
-    return (false);
-  for (size_t i = 0; i < sizeof(cmd->mask_source); ++i)
-    cmd->mask_source[i] = rand() % 256;
-  key.length = sizeof(key.tmp);
-  memcpy(key.tmp, id->secret, sizeof(id->secret));
-  memcpy(&key.tmp[sizeof(id->secret)], cmd->mask_source, sizeof(cmd->mask_source));
-  bunny_wide_hash(hash, key.tmp, key.length, mask, cmd_size);
+  const size_t	prefix = sizeof(t_bunny_clear_standard_command_header);
+  const size_t	offset = sizeof(t_bunny_ciphered_standard_command_header);
   
-  bunny_cipher_data(data, cmd_size, ciphering, (t_bunny_cipher_key*)&key);
-  bunny_erase_and_free((void*)mask, cmd_size);
+  if (identity == nullptr || command == nullptr || size < prefix || size > BUNNY_NETWORK_MAXIMUM_PACKET_SIZE)
+    {
+      errno = EINVAL;
+      return (false);
+    }
+  if (command->command <= BSCT_CHALLENGE_RESULT)
+    {
+      if (command->ciphered)
+	{
+	  errno = EINVAL;
+	  return (false);
+	}
+      return (true);
+    }
+  if ((int)hash < 0
+      || (int)ciphering < 0
+      || (hash >= BH_CUSTOM && gl_bunny_my_hash == nullptr)
+      || (ciphering >= BS_CUSTOM && gl_bunny_my_cipher == nullptr))
+    {
+      errno = EINVAL;
+      return (false);
+    }
+  if (size < offset || command->ciphered)
+    {
+      errno = EINVAL;
+      return (false);
+    }
+  if (!network::RandomBytes(command->mask_source, sizeof(command->mask_source)))
+    return (false);
+  const size_t	payload = size - offset;
+
+  if (payload)
+    {
+      auto	*mask = network::CommandMask(*identity, command->mask_source, payload, hash);
+      
+      if (mask == nullptr)
+	return (false);
+      bunny_cipher_data((char*)command + offset, payload, ciphering, mask);
+      network::ReleaseMask(mask);
+    }
+  command->ciphered = 1;
   return (true);
 }
+

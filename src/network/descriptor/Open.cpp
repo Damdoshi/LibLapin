@@ -5,108 +5,84 @@
 //
 // Bibliothèque Lapin
 
-#include		<string.h>
-#include		<errno.h>
-#include		<netinet/in.h>
-#include		<arpa/inet.h>
-#include		"lapin.h"
-#include		"private/network/network.hpp"
-#include		"private/network/reliable_udp.hpp"
+#include <cstring>
+#include <cerrno>
+#include <fcntl.h>
+#include <arpa/inet.h>
+#include "lapin.h"
+#include "private/network/network.hpp"
+#include "private/network/reliable_udp.hpp"
 
-network::Info		Network::Descriptor::Open(const ProtoSpec	&specs,
-						  uint16_t		_port,
-						  const std::string	&_ip)
+static bool nonblocking(int fd)
 {
-  unsigned int		tmp;
-
-  if (active)
-    Close();
-  if (_ip == "")
-    ip = htonl(INADDR_ANY);
-  else if ((ip = inet_addr(_ip.c_str())) == 0)
-    return (Info{});
-  port = htons(_port);
-
-  info = Info{};
+  const int flags = fcntl(fd, F_GETFL, 0);
+  return flags != -1 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1;
+}
+network::Info network::Descriptor::Open(const ProtoSpec &specs, uint16_t value,
+                                        const std::string &address)
+{
+  if (active) Close();
+  if (specs.protocol < BP_UDP_IMMEDIATE || specs.protocol > BP_TCP_TERMINATED_DATA ||
+      specs.size > BUNNY_NETWORK_MAXIMUM_PACKET_SIZE) { errno = EINVAL; return {}; }
+  ip = htonl(INADDR_ANY);
+  if (!address.empty() && inet_pton(AF_INET, address.c_str(), &ip) != 1)
+    { errno = EINVAL; return {}; }
+  port = htons(value);
+  info = {};
   info.sockaddr.sin_family = AF_INET;
   info.sockaddr.sin_addr.s_addr = ip;
   info.sockaddr.sin_port = port;
   info.socklen = sizeof(info.sockaddr);
-
-  if ((fd = socket(info.sockaddr.sin_family, !istcp(specs.protocol) ? SOCK_DGRAM : SOCK_STREAM, 0)) == -1)
-    return (Info{});
-
-  tmp = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &tmp, sizeof(tmp));
-
-  if (!istcp(specs.protocol))
-    {
-      tmp = 65536;
-      setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &tmp, sizeof(tmp));
-      setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &tmp, sizeof(tmp));
-    }
-
-  if (_ip == "")
-    if (bind(fd, (struct sockaddr*)&info.sockaddr, info.socklen) == -1)
-      goto CloseAndLeave;
-
+  fd = socket(AF_INET, istcp(specs.protocol) ? SOCK_STREAM : SOCK_DGRAM, 0);
+  if (fd == -1) return {};
+  int yes = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
   protocol = specs;
-
-  // TCP
+  connecting = listening = false;
+  auto failure = [this]()
+    {
+      const int error = errno;
+      close(fd); fd = -1; active = false; connecting = listening = false;
+      errno = error;
+      return Info{};
+    };
+  if (!nonblocking(fd)) return failure();
+  if (address.empty())
+    {
+      if (bind(fd, (sockaddr*)&info.sockaddr, info.socklen) == -1) return failure();
+      if (getsockname(fd, (sockaddr*)&info.sockaddr, &info.socklen) == -1) return failure();
+      port = info.sockaddr.sin_port;
+    }
   if (istcp(specs.protocol))
     {
-      if (_ip == "")
-	{
-	  if (listen(fd, SOMAXCONN) == -1)
-	    goto CloseAndLeave;
-	}
-      else
-	{
-	  if (connect(fd, (struct sockaddr*)&info.sockaddr, info.socklen) == -1)
-	    goto CloseAndLeave;
-	}
-      if (specs.size == 0)
-	protocol.size = BUNNY_NETWORK_MAXIMUM_PACKET_SIZE;
+      if (address.empty())
+        {
+          if (listen(fd, SOMAXCONN) == -1) return failure();
+          listening = true;
+        }
+      else if (connect(fd, (sockaddr*)&info.sockaddr, info.socklen) == -1)
+        {
+          if (errno != EINPROGRESS && errno != EINTR) return failure();
+          connecting = true;
+          connect_started = bunny_get_time() / 1e9;
+        }
+      if (protocol.size == 0) protocol.size = BUNNY_NETWORK_MAXIMUM_PACKET_SIZE;
     }
   else
     {
-      size_t udp_payload_max = 65507; // Maximum size of a UDP datagram payload.
-
-      if (specs.protocol == BP_UDP_RELIABLE)
-        {
-          if (udp_payload_max <= sizeof(ReliableUdpHeader))
-            goto CloseAndLeave;
-          udp_payload_max -= sizeof(ReliableUdpHeader);
-        }
-      if (specs.size == 0)
-        protocol.size = udp_payload_max;
-      else if (specs.size > udp_payload_max)
-        goto CloseAndLeave;
+      const size_t maximum = 65507 - (specs.protocol == BP_UDP_RELIABLE ? sizeof(ReliableUdpHeader) : 0);
+      if (specs.size > maximum) { errno = EMSGSIZE; return failure(); }
+      if (protocol.size == 0) protocol.size = maximum;
     }
-
-  active = true;
-  doomed = false;
-  return (info);
- CloseAndLeave:
-  close(fd);
-  fd = -1;
-  active = false;
-  doomed = false;
-  return (Info{});
+  active = true; doomed = false;
+  return info;
 }
-
-network::Info		network::Descriptor::Open(const ProtoSpec	&specs,
-						  int			_fd,
-						  network::Info		_info)
+network::Info network::Descriptor::Open(const ProtoSpec &specs, int accepted, Info remote)
 {
-  if (active)
-    Close();
-  ip = _info.sockaddr.sin_addr.s_addr;
-  port = _info.sockaddr.sin_port;
-  info = _info;
-  fd = _fd;
-  protocol = specs;
-  active = true;
-  doomed = false;
-  return (info);
+  if (active) Close();
+  if (!nonblocking(accepted)) return {};
+  ip = remote.sockaddr.sin_addr.s_addr; port = remote.sockaddr.sin_port;
+  info = remote; fd = accepted; protocol = specs;
+  active = true; doomed = connecting = listening = false;
+  return info;
 }

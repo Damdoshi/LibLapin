@@ -9,6 +9,7 @@
 
 bool			network::Peer::Close(void)
 {
+  Fail(ECANCELED);
   std::set<Descriptor*> copy = descriptors;
 
   descriptors.clear();

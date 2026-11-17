@@ -162,14 +162,14 @@ namespace			hbs
  *
  * @doc-lang en
  * @brief Stores one object state per world tick and supports rewind.
- * @description $Thbs::Frame@ keeps a circular history of $SStorage@ values associated with $Thbs::Tick@ values from a $Thbs::WorldClock@. Reading resynchronises the current state with the world clock. Writing stores the new state at the current tick. Evicted states are sent to the recorder stream.
+ * @description $Thbs::Frame@ keeps a circular history of $SStorage@ values associated with $Thbs::Tick@ values from a $Thbs::WorldClock@. Mutable access prepares a writable state for the current tick. Const access selects a state without allocating a history entry. Frozen snapshots describe the beginning of each tick; the mutable working state is separate. References must be reacquired after clock movement. Evicted states are sent to the recorder stream.
  * @see hbs::WorldClock
  * @see hbs::RangedValue
  * @see hbs::Serialisable
  *
  * @doc-lang fr
  * @brief Stocke un état d'objet par tick de monde et permet le retour en arrière.
- * @description $Thbs::Frame@ conserve un historique circulaire de valeurs $SStorage@ associées aux valeurs $Thbs::Tick@ d'une $Thbs::WorldClock@. La lecture resynchronise l'état courant avec l'horloge du monde. L'écriture stocke le nouvel état au tick courant. Les états expulsés sont envoyés vers le flux d'enregistrement.
+ * @description $Thbs::Frame@ conserve un historique circulaire de valeurs $SStorage@ associées aux valeurs $Thbs::Tick@ d'une $Thbs::WorldClock@. L'accès modifiable prépare l'état de travail du tick courant. L'accès constant consulte sans créer d'entrée. Les instantanés décrivent le début du tick et sont séparés de l'état modifiable. Les références doivent être reprises après un changement de tick. Les états expulsés sont envoyés vers le flux d'enregistrement.
  * @see hbs::WorldClock
  * @see hbs::RangedValue
  * @see hbs::Serialisable
@@ -180,53 +180,94 @@ namespace			hbs
   {
   private:
     static_assert(std::is_base_of<Serialisable, Storage>::value, "Storage must inherit from Serialisable");
+    static_assert(Capacity > 0, "Frame capacity must be positive");
 
   protected:
-    // Pile que l'on ne dépile qu'en cas de lag.
-    std::array<
-    std::pair<
-	hbs::Tick, Storage
-	>,
-      Capacity
-    >				data;
+    // Frozen states at the beginning of a tick; current is the writable state.
+    std::array<std::pair<hbs::Tick, Storage>, Capacity>
+				data;
     const WorldClock		&world_clock;
-    // Pour enregistrer les états qu'on va re ecrire.
     std::ostream		&recorder;
-    mutable RangedValue<
-      int, 0, Capacity, ExcessStrategy::LOOP
-      >				top;
-    mutable RangedValue<
-      int, 0, Capacity, ExcessStrategy::LOOP
-      >				bottom;
-    
+    size_t			top = 0;
+    size_t			bottom = 0;
+    size_t			count = 1;
+    Storage			current{};
+    Tick			current_tick;
+    mutable WorldClock::Observer
+				observer;
+
+    const Storage		&Past(Tick		tick) const
+    {
+      if (tick < data[bottom].first)
+        throw ExcessiveLag(tick, current_tick, data[bottom].first, Capacity);
+      if (tick > current_tick)
+	return (current);
+      size_t			index = top;
+
+      while (data[index].first > tick)
+        index = (index + Capacity - 1) % Capacity;
+      return (data[index].second);
+    }
+
+    void			Push(Tick		tick,
+				     const Storage	&state)
+    {
+      const size_t		next = (top + 1) % Capacity;
+
+      if (count == Capacity)
+        {
+          Store(data[bottom]);
+          // Store may throw: leave the live state untouched on failure.
+          data[next] = {tick, state};
+          bottom = (bottom + 1) % Capacity;
+        }
+      else
+        {
+          data[next] = {tick, state};
+          ++count;
+        }
+      top = next;
+    }
+
     linline void		Resync(void)
     {
-      hbs::Tick			now = world_clock;
-      auto			tmp = top;
+      const Tick		now = world_clock;
 
-      if (data[tmp].first == now)
-	return ;
-      if (data[tmp].first < now)
-	{
-	  // On rapatrie l'état passé à l'heure actuelle
-	  data[++top] = {now, data[tmp].second};
-	  if (top == bottom)
-	    bottom = top + 1;
-	  return ;
-	}
-      // On repart dans le passé
-      while (now < data[tmp].first)
-	{
-	  if (tmp == bottom)
-	    throw hbs::ExcessiveLag
-	      (world_clock,
-	       data[top].first,
-	       data[bottom].first,
-	       Capacity
-	       );
-	  tmp -= 1;
-	}
-      top = tmp;
+      if (observer.pending)
+        {
+          const Tick		floor = observer.floor;
+
+          current = Past(floor);
+          while (count > 1 && data[top].first > floor)
+            {
+              top = (top + Capacity - 1) % Capacity;
+              --count;
+            }
+          current_tick = floor;
+          observer.pending = false;
+        }
+      if (now < current_tick)
+        throw ExcessiveLag(now, current_tick, data[bottom].first, Capacity);
+      if (now > current_tick)
+        {
+          // The result of tick t is the beginning state of t+1. A gap needs
+          // one entry only, irrespective of the number of skipped ticks.
+          Push(current_tick + 1, current);
+          current_tick = now;
+        }
+    }
+
+    const Storage		&Read(void) const
+    {
+      const Tick		now = world_clock;
+
+      if (observer.pending)
+        {
+          const Tick		floor = observer.floor;
+
+          return (Past(now < floor ? now : floor));
+        }
+      return (now >= current_tick ? current : Past(now));
     }
 /**
  * @doc
@@ -307,7 +348,7 @@ namespace			hbs
     linline operator		Storage & (void)
     {
       Resync();
-      return (data[top].second);
+      return (current);
     }
 /**
  * @doc
@@ -333,8 +374,7 @@ namespace			hbs
  */
     linline operator		const Storage & (void) const
     {
-      Resync();
-      return (data[top].second);
+      return (Read());
     }
 /**
  * @doc
@@ -359,7 +399,7 @@ namespace			hbs
     linline Storage		*Now(void)
     {
       Resync();
-      return (&data[top].second);
+      return (&current);
     }
 /**
  * @doc
@@ -381,7 +421,7 @@ namespace			hbs
  */
     linline const Storage	*Now(void) const
     {
-      return (&data[top].second);
+      return (&Read());
     }
 
 /**
@@ -397,25 +437,19 @@ namespace			hbs
  * @doc-lang en
  * @brief Stores a new state at the current world tick.
  * @param sto State to store.
- * @description If the current tick already owns an entry, this entry is replaced. Otherwise a new entry is pushed into the circular history, possibly recording the evicted future slot.
+ * @description Replaces the writable state at the current tick, preserving its beginning snapshot for rollback. Invalidated future states are discarded; only evicted past states are recorded.
  * @return-success Returns the stored state.
  *
  * @doc-lang fr
  * @brief Stocke un nouvel état au tick courant du monde.
  * @param sto État à stocker.
- * @description Si le tick courant possède déjà une entrée, elle est remplacée. Sinon une nouvelle entrée est poussée dans l'historique circulaire, en enregistrant éventuellement l'emplacement futur expulsé.
+ * @description Remplace l'état de travail au tick courant en préservant son instantané de début pour le rejeu. Le futur invalidé est abandonné ; seuls les états passés expulsés sont enregistrés.
  * @return-success Renvoie l'état stocké.
  */
     linline Storage		&operator=(const Storage	&sto)
     {
-      Tick			tick = world_clock;
-
-      if (tick == data[top].first)
-	return (data[top].second = sto);
-      if (data[top + 1].first != 0)
-	Store(top + 1);
-      data[++top] = {tick, sto};
-      return (data[top].second);
+      Resync();
+      return (current = sto);
     }
 
 /**
@@ -440,14 +474,12 @@ namespace			hbs
  */
     Frame(const WorldClock	&wc,
 	  std::ostream		&os)
-      : world_clock(wc),
-	recorder(os),
-	top(0),
-	bottom(0)
+      : world_clock(wc), recorder(os), current_tick(wc)
     {
-      for (size_t i = 0; i < Capacity; ++i)
-	data[i].first = 0;
+      data[0] = {current_tick, current};
+      world_clock.Attach(observer);
     }
+
 /**
  * @doc
  * @doc-symbol hbs::Frame::Frame(storage)
@@ -473,9 +505,10 @@ namespace			hbs
     Frame(const WorldClock	&wc,
 	  std::ostream		&os,
 	  const Storage		&sto)
-      : Frame(wc, os)
+      : world_clock(wc), recorder(os), current(sto), current_tick(wc)
     {
-      *this = sto;
+      data[0] = {current_tick, current};
+      world_clock.Attach(observer);
     }
 /**
  * @doc
@@ -498,12 +531,21 @@ namespace			hbs
  * @description La frame copiée conserve des références vers la même horloge de monde et le même flux d'enregistrement que $Sf@.
  */
     Frame(const Frame<Storage, Capacity> &f)
-      : data(f.data),
-	world_clock(f.world_clock),
-	recorder(f.recorder),
-	top(f.top),
-	bottom(f.bottom)
-    {}
+      : world_clock(f.world_clock), recorder(f.recorder),
+        top(f.top), bottom(f.bottom), count(f.count), current(f.current),
+        current_tick(f.current_tick)
+    {
+      // Unused slots need not contain an initialized user state.
+      for (size_t n = 0; n < count; ++n)
+        {
+          const size_t index = (bottom + n) % Capacity;
+          data[index] = f.data[index];
+        }
+      observer.floor = f.observer.floor;
+      observer.pending = f.observer.pending;
+      world_clock.Attach(observer);
+    }
+
 /**
  * @doc
  * @doc-symbol hbs::Frame::Frame(args)
@@ -529,10 +571,12 @@ namespace			hbs
     template <typename ...Arg>
     Frame(const WorldClock	&wc,
 	  std::ostream		&os,
-	  Arg...		args)
-      : Frame(wc, os)
+	  Arg&&...		args)
+      : world_clock(wc), recorder(os), current{std::forward<Arg>(args)...},
+        current_tick(wc)
     {
-      *this = Storage{std::forward<Arg>(args)...};
+      data[0] = {current_tick, current};
+      world_clock.Attach(observer);
     }
 /**
  * @doc
@@ -551,7 +595,9 @@ namespace			hbs
  * @brief Détruit un historique de frame.
  */
     virtual ~Frame(void)
-    {}
+    {
+      if (observer.clock) observer.clock->Detach(observer);
+    }
   };
 }
 

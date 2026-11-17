@@ -26,8 +26,16 @@ namespace		network
     std::vector<char>	data;
     t_bunny_written	wt = NULL;
     void		*wtdata = NULL;
+    t_bunny_write_status_callback
+			status = NULL;
+    void		*statusdata = NULL;
+    size_t		charge = 0;
+    double		queued_at = 0;
 
-    WriteRequest(const char *start, size_t len, t_bunny_written w, void *wtd)
+    WriteRequest(const char	*start,
+		 size_t		len,
+		 t_bunny_written w,
+		 void		*wtd)
       : wt(w), wtdata(wtd)
     {
       if (len)
@@ -38,9 +46,23 @@ namespace		network
 	}
     }
 
-    WriteRequest(const char *start, const char *end, t_bunny_written w, void *wtd)
+    WriteRequest(const char	*start,
+		 const char	*end,
+		 t_bunny_written w,
+		 void		*wtd)
       : WriteRequest(start, start != NULL && end != NULL ? (size_t)(end - start) : 0, w, wtd)
     {}
+  };
+
+  struct		WriteNotification
+  {
+    Info			info;
+    t_bunny_write_status	status;
+    int				error;
+    t_bunny_write_status_callback
+				callback;
+    t_bunny_written		written;
+    void			*user_data;
   };
   class			IOException : public std::runtime_error
   {
@@ -68,6 +90,13 @@ namespace		network
     bool		free_data = true;
     t_bunny_written	wt = NULL;
     void		*wtdata = NULL;
+    t_bunny_write_status_callback
+			status = NULL;
+    void		*statusdata = NULL;
+    size_t		charge = 0;
+    bool		reliable_data = false;
+    uint32_t		sequence = 0;
+    bool		control = false;
 
     void		DoNotFreeData(void)
     {
@@ -91,6 +120,12 @@ namespace		network
       com.data = NULL;
       wt = com.wt;
       wtdata = com.wtdata;
+      status = com.status;
+      statusdata = com.statusdata;
+      charge = com.charge;
+      reliable_data = com.reliable_data;
+      sequence = com.sequence;
+      control = com.control;
       return (*this);
     }
 

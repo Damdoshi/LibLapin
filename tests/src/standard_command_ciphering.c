@@ -44,7 +44,7 @@ int main(void)
         t_command cmd[3];
         cmd[0].header.ciphered = 0;
         cmd[0].header.command =
-          rand() % (UINT32_MAX - BSCT_LAST_STANDARD_COMMAND) + BSCT_LAST_STANDARD_COMMAND;
+          rand() % (BSCT_GROUP_SEND - BSCT_LAST_STANDARD_COMMAND) + BSCT_LAST_STANDARD_COMMAND;
         cmd[0].header.declared_sending_date = (float)bunny_get_time();
         for (k = 0; k < NBRCELL(cmd[0].header.mask_source); ++k)
           cmd[0].header.mask_source[k] = 0;

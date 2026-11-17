@@ -20,7 +20,7 @@ bool		network::Descriptor::GetMessage(Communication	&com)
   //    - Que le descriptor n'est plus actif
   //	- Que c'est l'élément le plus à droit du tableau
   if (!active && inqueue.empty() && network->nbr == position + 1)
-    for (int i = position; i >= 0 && !network->descriptors[i]; --i)
+    for (int i = position; i >= 0 && !network->descriptors[i].active && network->descriptors[i].inqueue.empty(); --i)
       network->nbr -= 1;
 
   return (true);

@@ -8,6 +8,7 @@
 #ifndef				__LAPIN_NETWORK_DESCRIPTOR_HPP__
 # define			__LAPIN_NETWORK_DESCRIPTOR_HPP__
 # include			<stdint.h>
+# include			<errno.h>
 # include			<unistd.h>
 # include			<queue>
 # include			<string>
@@ -39,6 +40,9 @@ namespace			network
 
     bool			active;
     bool			doomed;
+    bool			connecting = false;
+    bool			listening = false;
+    double			connect_started = 0;
     int				fd;
 
     uint32_t			ip;
@@ -53,7 +57,7 @@ namespace			network
     size_t			inbuffer_size;
     size_t			rcursor;
 
-    struct size_plus_data
+    struct			size_plus_data
     {
       uint32_t			size;
       char			data[0];
@@ -66,6 +70,7 @@ namespace			network
 				       size_t			maxsize);
     // Handle protocol
     bool			Write(void);
+    void			ArmWrite(double			now);
     bool			Read(void);
     bool			ShiftInBuffer(const Info	&info,
 					      const ProtoSpec	&spec,
@@ -114,7 +119,11 @@ namespace			network
 					   const Info		&info,
 					   const ProtoSpec	&specs,
 					   t_bunny_written	wt = NULL,
-					   void			*wtdata = NULL);
+					   void			*wtdata = NULL,
+					   t_bunny_write_status_callback status = NULL,
+					   void			*statusdata = NULL,
+					   size_t		charge = 0,
+					   double		queued_at = 0);
     template <typename T>
     bool			SetMessage(T const		&data,
 					   const Info		&info,
@@ -122,13 +131,13 @@ namespace			network
 					   t_bunny_written	wt = NULL,
 					   void			*wtdata = NULL)
     {
-      if (SetMessage(&data, sizeof(data), info, specs, wt, wtdata) == false)
+      if (SetMessage((const char*)&data, sizeof(data), info, specs, wt, wtdata) == false)
 	throw IOException(__PRETTY_FUNCTION__);
       return (*this);
     }
 
     void			Doom(void);
-    bool			Close(void);
+    bool			Close(int			error = ECANCELED);
 
     bool			Dump(t_bunny_configuration	*cnf,
 				     size_t			index) const;

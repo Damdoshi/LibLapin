@@ -6,6 +6,7 @@
 // Bibliothèque Lapin
 
 #include	<poll.h>
+#include <algorithm>
 #include	<arpa/inet.h>
 #include	<errno.h>
 #include	<stdlib.h>
@@ -75,7 +76,8 @@ static bool	queue_rudp_control(std::list<network::Communication> &outqueue,
   hdr.acknowledge = htonl(acknowledge);
   try
     {
-      outqueue.emplace_back(rinfo, (const char*)&hdr, sizeof(hdr), nullptr, nullptr);
+      outqueue.emplace_front(rinfo, (const char*)&hdr, sizeof(hdr), nullptr, nullptr);
+      outqueue.front().control = true;
     }
   catch (...)
     {
@@ -111,6 +113,8 @@ bool		network::Descriptor::Read(void)
   if (inbuffer_size == 0)
     {
       size_t read_size = specs.size;
+      if (specs.protocol == BP_TCP_SIZED_PLUS_DATA)
+        read_size = std::max(read_size, sizeof(uint32_t));
 
       // BP_UDP_RELIABLE expose specs.size comme taille utile maximale.
       // Sur le fil, le datagramme contient en plus l'en-tête RUDP interne.
@@ -132,15 +136,20 @@ bool		network::Descriptor::Read(void)
 	}
       else
 	{
-	  rinfo.socklen = sizeof(rinfo.sockaddr);
-	  len = recvfrom
-	    (fd,
-	     &inbuffer[rcursor],
-	     inbuffer_size - rcursor,
-	     0,
-	     (struct sockaddr*)&rinfo.sockaddr,
-	     &rinfo.socklen
-	     );
+          rinfo.socklen = sizeof(rinfo.sockaddr);
+          struct iovec vector = {inbuffer, inbuffer_size};
+          struct msghdr message = {};
+          message.msg_name = &rinfo.sockaddr;
+          message.msg_namelen = rinfo.socklen;
+          message.msg_iov = &vector;
+          message.msg_iovlen = 1;
+          len = recvmsg(fd, &message, 0);
+          rinfo.socklen = message.msg_namelen;
+          if (len >= 0 && (message.msg_flags & MSG_TRUNC))
+            {
+              queue_read_error(inqueue, rinfo, EMSGSIZE);
+              return true;
+            }
 	}
       if (len == -1)
 	{
@@ -170,7 +179,7 @@ bool		network::Descriptor::Read(void)
 	{
 	  // Préviens la déconnexion d'un client
 	  inqueue.emplace_back(rinfo, false);
-	  return (Close());
+	  return (Close(ECONNRESET));
 	}
 
       // On ajoute le pair au descripteur si ce n'est pas deja fait
@@ -178,8 +187,8 @@ bool		network::Descriptor::Read(void)
 	if (peer.AttachDescriptor(*this, specs, &rinfo) == false && peer.descriptors.size() == 0)
 	  network->peers.erase(rinfo);
 
-      // Purement indicatif - non exploité actuellement
-      peer.last_message = bunny_get_time() / 1e9;
+      if (specs.protocol != BP_UDP_RELIABLE)
+        peer.last_message = bunny_get_time() / 1e9;
     }
   else
     len = 0;
@@ -201,10 +210,13 @@ bool		network::Descriptor::Read(void)
       uint32_t	payload_size = ntohl(hdr->payload_size);
       Peer	&peer = it->second;
 
-      if (magic != RUDP_MAGIC || hdr->version != RUDP_VERSION || header_size < sizeof(ReliableUdpHeader))
+      if (magic != RUDP_MAGIC || hdr->version != RUDP_VERSION || header_size != sizeof(ReliableUdpHeader))
 	return (true);
-      if ((size_t)len < (size_t)header_size || payload_size > (size_t)len - header_size)
-	return (true);
+      if ((size_t)len != (size_t)header_size + payload_size || payload_size > specs.size)
+        return true;
+      if (hdr->type < RUDP_DATA || hdr->type > RUDP_HEARTBEAT_RESPONSE ||
+          (hdr->type != RUDP_DATA && payload_size != 0)) return true;
+      peer.last_message = bunny_get_time() / 1e9;
 
       double now = bunny_get_time() / 1e9;
 
@@ -218,10 +230,19 @@ bool		network::Descriptor::Read(void)
 	  auto pit = peer.rudp_pending.find(acknowledge);
 	  if (pit != peer.rudp_pending.end())
 	    {
-	      peer.rudp_usual_delay = (now - pit->second.first_send) / 2.0;
-	      if (pit->second.wt != NULL)
-		pit->second.wt(*(t_bunny_network_info*)&rinfo, pit->second.wtdata);
-	      peer.rudp_pending.erase(pit);
+              // Ignore ACKs for data that has not actually left the socket.
+              if (pit->second.attempts == 0) return true;
+              if (pit->second.attempts == 1) peer.ObserveRtt(now - pit->second.first_send);
+              network->Notify(rinfo, BWS_ACKNOWLEDGED, 0, pit->second.status, pit->second.statusdata);
+              network->NotifyWritten(rinfo, pit->second.wt, pit->second.wtdata);
+              peer.Finish(pit->second.charge);
+              // A retransmission may be queued when an earlier ACK arrives.
+              for (auto *desc : peer.descriptors)
+                for (auto queued = desc->outqueue.begin(); queued != desc->outqueue.end();)
+                  if (queued->reliable_data && queued->info == rinfo && queued->sequence == acknowledge)
+                    queued = desc->outqueue.erase(queued);
+                  else ++queued;
+              peer.rudp_pending.erase(pit);
 	    }
 	  return (true);
 	}
@@ -239,7 +260,7 @@ bool		network::Descriptor::Read(void)
 
 	  if (hit != peer.rudp_pending_heartbeats.end())
 	    {
-	      peer.rudp_usual_delay = (now - hit->second) / 2.0;
+              peer.ObserveRtt(now - hit->second);
 	      peer.rudp_last_heartbeat_response = now;
 	      peer.rudp_pending_heartbeats.erase(hit);
 	    }
@@ -257,33 +278,29 @@ bool		network::Descriptor::Read(void)
 	return (true);
 #endif
 
-      if (queue_rudp_control(outqueue, pollfd, rinfo, RUDP_ACK, 0, sequence) == false)
-	return (false);
-
-      if (peer.rudp_delivered_sequences.find(sequence) != peer.rudp_delivered_sequences.end())
-	return (true);
-
-      try
-	{
-	  inqueue.emplace_back(rinfo, (size_t)payload_size);
-	}
-      catch (...)
-	{
-	  return (false);
-	}
-      if (payload_size)
-	memcpy(inqueue.back().data, &inbuffer[header_size], payload_size);
-
-      peer.rudp_delivered_sequences.insert(sequence);
-      peer.rudp_delivered_order.push_back(sequence);
-      while (peer.rudp_delivered_order.size() > RUDP_DELIVERED_HISTORY)
-	{
-	  uint32_t old = peer.rudp_delivered_order.front();
-	  peer.rudp_delivered_order.pop_front();
-	  peer.rudp_delivered_sequences.erase(old);
-	}
-      peer.rudp_has_received_sequence = true;
-      peer.rudp_last_received_sequence = sequence;
+      // Serial-number window, including wraparound. Old values are never
+      // reclassified as new merely because their delivery record was evicted.
+      bool newer = !peer.rudp_has_received_sequence ||
+        (sequence != peer.rudp_last_received_sequence &&
+         (uint32_t)(sequence - peer.rudp_last_received_sequence) < 0x80000000u);
+      uint32_t age = newer ? 0 : peer.rudp_last_received_sequence - sequence;
+      if (!newer && age >= RUDP_DELIVERED_HISTORY) return true;
+      if (!newer && peer.rudp_received[age])
+        return queue_rudp_control(outqueue, pollfd, rinfo, RUDP_ACK, 0, sequence);
+      try { inqueue.emplace_back(rinfo, (size_t)payload_size); }
+      catch (...) { queue_read_error(inqueue, rinfo, ENOMEM); return true; }
+      if (payload_size) memcpy(inqueue.back().data, &inbuffer[header_size], payload_size);
+      if (newer)
+        {
+          if (peer.rudp_has_received_sequence)
+            peer.rudp_received <<= (uint32_t)(sequence - peer.rudp_last_received_sequence);
+          else peer.rudp_received.reset();
+          peer.rudp_last_received_sequence = sequence;
+          peer.rudp_has_received_sequence = true;
+        }
+      peer.rudp_received.set(age);
+      // ACK only after the complete message has been accepted locally.
+      queue_rudp_control(outqueue, pollfd, rinfo, RUDP_ACK, 0, sequence);
       rcursor = 0;
       return (true);
     }

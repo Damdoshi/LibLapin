@@ -5,17 +5,10 @@
 //
 // Bibliothèque Lapin
 
-#include		"lapin_private.h"
+#include "lapin_private.h"
 
-int			Network::GetSendingPacketCount(void) const
+int Network::GetSendingPacketCount(void) const
 {
-  int			ret = 0;
-
-  for (size_t i = 0; i < nbr; ++i)
-    ret += descriptors[i].GetSendingPacketCount();
-  return (ret);
+  // Logical application requests: queued, partially sent, or awaiting RUDP ACK.
+  return (int)outgoing_messages;
 }
-
-
-
-

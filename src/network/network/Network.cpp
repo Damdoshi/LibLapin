@@ -23,5 +23,9 @@ Network::Network(void)
 }
 
 Network::~Network(void)
-{}
+{
+  destroying = true;
+  for (auto &desc : descriptors) desc.Close();
+  peers.clear();
+}
 

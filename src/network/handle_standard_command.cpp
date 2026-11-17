@@ -4,44 +4,69 @@
 // Bibliotheque Lapin
 
 #include		"lapin_private.h"
+#include		"private/network/authentication.hpp"
+#include		"private/network/group.hpp"
+#include		<cmath>
+#include		<cstring>
+#include		<strings.h>
 
-static t_bunny_standard_command	*handle_ciphering
-  (const t_bunny_identity	*id, // Coté serveur: qui me parle. Coté client: moi.
-   t_bunny_standard_command	*cmd,
-   size_t			cmd_size,
-   t_bunny_hash_algorithm	hash,
-   t_bunny_ciphering		ciphering
-   )
+namespace
 {
-  size_t			offset = (size_t)&cmd->mask_source[sizeof(cmd->mask_source)] - (size_t)cmd;
-  void				*data = &((char*)cmd)[offset];
-  char				*mask;
-  struct {
-    int32_t			length;
-    char			tmp[sizeof(id->secret) + sizeof(cmd->mask_source)];
-  } key;
+  t_bunny_standard_command_handling failure(int error)
+  {
+    errno = error;
+    return (BSCH_FAILURE);
+  }
 
-  if (!cmd->ciphered)
-    return (cmd);
-  if (cmd_size >= BUNNY_NETWORK_MAXIMUM_PACKET_SIZE || cmd_size < offset)
-    return (NULL);
-  cmd_size -= offset;
+  bool				pending_expired(const t_bunny_identity	&identity,
+						double			now)
+  {
+    const double	timeout = identity.auth_timeout > 0 ? identity.auth_timeout : 10.0;
+    return (now - identity.auth_started_at >= timeout);
+  }
 
-  if ((mask = (char*)malloc(cmd_size)) == NULL)
-    return (NULL);
-  key.length = sizeof(key.tmp);
-  memcpy(key.tmp, id->secret, sizeof(id->secret));
-  memcpy(&key.tmp[sizeof(id->secret)], cmd->mask_source, sizeof(cmd->mask_source));
-  bunny_wide_hash(hash, key.tmp, key.length, mask, cmd_size);
-  bunny_uncipher_data(data, cmd_size, ciphering, (t_bunny_cipher_key*)&key);
+  void				finish_challenge(t_bunny_identity &identity)
+  {
+    identity.auth_phase = BAP_IDLE;
+    identity.auth_started_at = 0;
+    identity.last_challenge = 0;
+  }
 
-  cmd->ciphered = 0;
-  for (size_t i = 0; i < sizeof(cmd->mask_source); ++i)
-    cmd->mask_source[i] = 0;
-  bunny_erase_and_free((void*)mask, cmd_size);
-  return (cmd);
+  bool				uncipher(t_bunny_identity		&identity,
+					 t_bunny_standard_command	&command,
+					 size_t				size,
+					 t_bunny_hash_algorithm		hash,
+					 t_bunny_ciphering		ciphering)
+  {
+    if (!command.ciphered)
+      return (true);
+    if ((int)hash < 0 || (int)ciphering < 0 ||
+	(hash >= BH_CUSTOM && gl_bunny_my_hash == nullptr) ||
+	(ciphering >= BS_CUSTOM && gl_bunny_my_uncipher == nullptr))
+      {
+	errno = EINVAL;
+	return (false);
+      }
+    const size_t	offset = sizeof(t_bunny_ciphered_standard_command_header);
+    if (size < offset || command.command <= BSCT_CHALLENGE_RESULT)
+      {
+	errno = EINVAL;
+	return (false);
+      }
+    const size_t	payload = size - offset;
+    if (payload)
+      {
+	auto		*mask = network::CommandMask(identity, command.mask_source, payload, hash);
+	if (mask == nullptr)
+	  return (false);
+	bunny_uncipher_data((char*)&command + offset, payload, ciphering, mask);
+	network::ReleaseMask(mask);
+      }
+    command.ciphered = 0;
+    memset(command.mask_source, 0, sizeof(command.mask_source));
+    return (true);
+  }
 }
-
 
 /**
  * @doc
@@ -74,121 +99,166 @@ static t_bunny_standard_command	*handle_ciphering
  * @see t_bunny_standard_command, t_bunny_standard_command_handling, bunny_cipher_standard_command
  */
 t_bunny_standard_command_handling bunny_handle_standard_command
-  (t_bunny_identity		*id,
-   t_bunny_standard_command	*cmd,
-   size_t			cmd_size,
+  (t_bunny_identity		*identity,
+   t_bunny_standard_command	*command,
+   size_t			size,
    t_bunny_hash_algorithm	hash,
-   t_bunny_ciphering		ciphering
-   )
+   t_bunny_ciphering		ciphering)
 {
-  if (handle_ciphering(id, cmd, cmd_size, hash, ciphering) == NULL)
-    return (BSCH_FAILURE);
-  // On enregistre la dernière date de l'échange
-  id->last_exchange = bunny_get_time() / 1e9;
-  if (cmd->command >= BSCT_LAST_STANDARD_COMMAND)
-    return (BSCH_TO_BE_DONE);
-  switch (cmd->command)
+  if (identity == nullptr || command == nullptr ||
+      size < sizeof(t_bunny_clear_standard_command_header) ||
+      size > BUNNY_NETWORK_MAXIMUM_PACKET_SIZE)
+    return (failure(EINVAL));
+  if (identity->auth_side != BAS_SERVER && identity->auth_side != BAS_CLIENT)
+    return (failure(EINVAL));
+
+  if (command->command <= BSCT_CHALLENGE_RESULT)
+    {
+      static const size_t	sizes[BSCT_CHALLENGE_RESULT + 1] =
+	{
+	  sizeof(t_bunny_heartbeat_command),
+	  sizeof(t_bunny_heartbeat_response_command),
+	  sizeof(t_bunny_challenge_request_command),
+	  sizeof(t_bunny_challenge_command),
+	  sizeof(t_bunny_challenge_response_command),
+	  sizeof(t_bunny_challenge_result_command)
+	};
+
+      if (command->ciphered || size != sizes[command->command])
+	return (failure(EINVAL));
+    }
+  else if (network::IsGroupCommand(command->command))
+    {
+      if (identity->validated != BIS_IDENTITY_CONFIRMED)
+	return (failure(EACCES));
+      const bool	ciphered = command->ciphered;
+      if (!uncipher(*identity, *command, size, hash, ciphering))
+	return (BSCH_FAILURE);
+      return (network::HandleGroupCommand(identity, command, size, ciphered, hash, ciphering));
+    }
+  else
+    {
+      if (!uncipher(*identity, *command, size, hash, ciphering))
+	return (BSCH_FAILURE);
+      identity->last_exchange = bunny_get_time() / 1e9;
+      return (BSCH_TO_BE_DONE);
+    }
+
+  const double		now = bunny_get_time() / 1e9;
+  if ((command->command == BSCT_CHALLENGE_REQUEST || command->command == BSCT_CHALLENGE) &&
+      ((int)hash < 0 || (hash >= BH_CUSTOM && gl_bunny_my_hash == nullptr)))
+    return (failure(EINVAL));
+  switch (command->command)
     {
     case BSCT_HEARTBEAT:
       {
-	t_bunny_heartbeat_response_command resp = {
-	  0,
-	  BSCT_HEARTBEAT_RESPONSE,
-	  (float)(bunny_get_time() / 1e9),
-	  cmd->heartbeat.declared_sending_date
-	};
+	t_bunny_heartbeat_response_command	response =
+	  {
+	    0, BSCT_HEARTBEAT_RESPONSE, (float)now, command->heartbeat.declared_sending_date
+	  };
 
-	if (bunny_network_write(id->info, &resp, sizeof(resp)) == false)
+	if (!bunny_network_write(identity->info, &response, sizeof(response)))
 	  return (BSCH_FAILURE);
-	return (BSCH_SUCCESS);
+	break;
       }
     case BSCT_HEARTBEAT_RESPONSE:
       {
-	float			start = cmd->heartbeat_response.original_sending_date;
-	float			mid = cmd->heartbeat_response.declared_sending_date;
-	float			end = (float)(bunny_get_time() / 1e9);
-	float			half = (end - start) / 2.0f;
-
-	id->usual_delay = half;
-	id->estimated_clock_difference = (mid - start) - half;
-	return (BSCH_SUCCESS);
+	const float	start = command->heartbeat_response.original_sending_date;
+	const float	middle = command->heartbeat_response.declared_sending_date;
+	const float	end = (float)now;
+	if (!std::isfinite(start) || !std::isfinite(middle) || start > end)
+	  return (failure(EINVAL));
+	const float	half = (end - start) / 2;
+	identity->usual_delay = half;
+	identity->estimated_clock_difference = (middle - start) - half;
+	break;
       }
     case BSCT_CHALLENGE_REQUEST:
       {
-	// On a recu une demande de reconnaissance d'identité
-	// On enregistre l'identitée demandée
-	id->validated = BIS_AWAITING_CONFIRMATION;
-	strncpy(id->identity, (char*)cmd->challenge_request.identity, sizeof(id->identity));
-
-	char			buffer[sizeof(id->secret) + sizeof(cmd->challenge.challenge)];
-	t_bunny_challenge_command resp = {
-	  0,
-	  BSCT_CHALLENGE,
-	  (float)(bunny_get_time() / 1e9),
-	  {}
-	};
-
-	memcpy(buffer, id->secret, sizeof(id->secret));
-	for (size_t i = 0; i < sizeof(resp.challenge); ++i)
-	  {
-	    resp.challenge[i] = rand() % 255;
-	    buffer[sizeof(id->secret) + i] = resp.challenge[i];
-	  }
-	id->last_challenge = bunny_hash(hash, buffer, sizeof(buffer));
-
-	// On envoit le défi
-	if (bunny_network_write(id->info, &resp, sizeof(resp)) == false)
+	if (identity->auth_side != BAS_SERVER)
+	  return (failure(EACCES));
+	const char	*name = command->challenge_request.identity;
+	if (memchr(name, 0, IDENTITY_SIZE) == nullptr ||
+	    memchr(identity->identity, 0, IDENTITY_SIZE) == nullptr ||
+	    identity->identity[0] == 0 || strcasecmp(name, identity->identity) != 0)
+	  return (failure(EACCES));
+	t_bunny_challenge_command	response = {0, BSCT_CHALLENGE, (float)now, {}};
+	if (!network::RandomBytes(response.challenge, sizeof(response.challenge)))
 	  return (BSCH_FAILURE);
-	return (BSCH_SUCCESS);
+	unsigned char	input[IDENTITY_SECRET_SIZE + sizeof(response.challenge)];
+	memcpy(input, identity->secret, IDENTITY_SECRET_SIZE);
+	memcpy(input + IDENTITY_SECRET_SIZE, response.challenge, sizeof(response.challenge));
+	const auto	expected = bunny_hash(hash, input, sizeof(input));
+	network::Wipe(input, sizeof(input));
+	if (!bunny_network_write(identity->info, &response, sizeof(response)))
+	  return (BSCH_FAILURE);
+	identity->validated = BIS_AWAITING_CONFIRMATION;
+	identity->last_challenge = expected;
+	identity->auth_started_at = now;
+	identity->auth_phase = BAP_WAIT_RESPONSE;
+	break;
       }
     case BSCT_CHALLENGE:
       {
-	// On a recu un défi à relever
-	t_bunny_challenge_response_command resp = {
-	  0,
-	  BSCT_CHALLENGE_RESPONSE,
-	  (float)(bunny_get_time() / 1e9),
-	  {}
-	};
-	// On prépare le tampon pour relever le défi
-	char			buffer[sizeof(id->secret) + sizeof(cmd->challenge.challenge)];
-
-	memcpy(buffer, id->secret, sizeof(id->secret));
-	memcpy(&buffer[sizeof(id->secret)], cmd->challenge.challenge, sizeof(cmd->challenge.challenge));
-	resp.response = bunny_hash(hash, buffer, sizeof(buffer));
-
-	if (bunny_network_write(id->info, &resp, sizeof(resp)) == false)
+	if (identity->auth_side != BAS_CLIENT || identity->auth_phase != BAP_IDLE ||
+	    identity->validated != BIS_AWAITING_CONFIRMATION)
+	  return (failure(EACCES));
+	t_bunny_challenge_response_command	response = {0, BSCT_CHALLENGE_RESPONSE, (float)now, 0};
+	unsigned char	input[IDENTITY_SECRET_SIZE + sizeof(command->challenge.challenge)];
+	memcpy(input, identity->secret, IDENTITY_SECRET_SIZE);
+	memcpy(input + IDENTITY_SECRET_SIZE,
+	       command->challenge.challenge,
+	       sizeof(command->challenge.challenge));
+	response.response = bunny_hash(hash, input, sizeof(input));
+	network::Wipe(input, sizeof(input));
+	if (!bunny_network_write(identity->info, &response, sizeof(response)))
 	  return (BSCH_FAILURE);
-	return (BSCH_SUCCESS);
+	identity->auth_started_at = now;
+	identity->auth_phase = BAP_WAIT_RESULT;
+	break;
       }
     case BSCT_CHALLENGE_RESPONSE:
       {
-	// On a recu une réponse au défi généré pour reconnaitre une identité
-	// Si le résultat n'est pas celui attendu, on rejette l'authentification
-	if (id->validated != BIS_AWAITING_CONFIRMATION)
-	  return (BSCH_SUCCESS);
-	if (id->last_challenge == cmd->challenge_response.response)
-	  id->validated = BIS_IDENTITY_CONFIRMED;
-	else
-	  id->validated = BIS_IDENTITY_REFUSED;
-	t_bunny_challenge_result_command resp = {
-	  0,
-	  BSCT_CHALLENGE_RESULT,
-	  (float)(bunny_get_time() / 1e9),
-	  (uint8_t)(id->validated == BIS_IDENTITY_CONFIRMED ? 1 : 0)
-	};
-
-	if (bunny_network_write(id->info, &resp, sizeof(resp)) == false)
-	  return (BSCH_FAILURE);
-	return (BSCH_SUCCESS);
+	if (identity->auth_side != BAS_SERVER || identity->auth_phase != BAP_WAIT_RESPONSE ||
+	    identity->validated != BIS_AWAITING_CONFIRMATION)
+	  return (failure(EACCES));
+	if (pending_expired(*identity, now))
+	  {
+	    identity->validated = BIS_IDENTITY_REFUSED;
+	    finish_challenge(*identity);
+	    return (failure(ETIMEDOUT));
+	  }
+	const bool	accepted = identity->last_challenge == command->challenge_response.response;
+	identity->validated = accepted ? BIS_IDENTITY_CONFIRMED : BIS_IDENTITY_REFUSED;
+	finish_challenge(*identity);
+	t_bunny_challenge_result_command response = {0, BSCT_CHALLENGE_RESULT, (float)now, (uint8_t)accepted};
+	if (!bunny_network_write(identity->info, &response, sizeof(response)))
+	  {
+	    identity->validated = BIS_IDENTITY_REFUSED;
+	    return (BSCH_FAILURE);
+	  }
+	break;
       }
     case BSCT_CHALLENGE_RESULT:
       {
-	id->validated = cmd->challenge_result.result ? BIS_IDENTITY_CONFIRMED : BIS_IDENTITY_REFUSED;
-	return (BSCH_SUCCESS);
+	if (identity->auth_side != BAS_CLIENT || identity->auth_phase != BAP_WAIT_RESULT ||
+	    identity->validated != BIS_AWAITING_CONFIRMATION)
+	  return (failure(EACCES));
+	if (pending_expired(*identity, now))
+	  {
+	    identity->validated = BIS_IDENTITY_REFUSED;
+	    finish_challenge(*identity);
+	    return (failure(ETIMEDOUT));
+	  }
+	if (command->challenge_result.result > 1)
+	  return (failure(EINVAL));
+	identity->validated = command->challenge_result.result ? BIS_IDENTITY_CONFIRMED : BIS_IDENTITY_REFUSED;
+	finish_challenge(*identity);
+	break;
       }
     default:
-      return (BSCH_TO_BE_DONE);
+      return (failure(EINVAL));
     }
-  return (BSCH_TO_BE_DONE);
+  identity->last_exchange = now;
+  return (BSCH_SUCCESS);
 }

@@ -13,6 +13,11 @@ network::Peer::Peer(void)
 
 network::Peer::~Peer(void)
 {
+  if (identity)
+    {
+      volatile unsigned char *bytes=(volatile unsigned char*)identity.get();
+      for (size_t i=0;i<sizeof(t_bunny_identity);++i) bytes[i]=0;
+    }
   std::set<Descriptor*> copy = descriptors;
 
   descriptors.clear();

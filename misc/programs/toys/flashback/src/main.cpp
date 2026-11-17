@@ -2,8 +2,8 @@
 #include		"flashback.hpp"
 
 BallBase::BallBase(const Flashback &fb)
-  : position({(double)(rand() % fb.window->buffer.width), (double)(rand() % fb.window->buffer.height)}),
-    speed({(rand() % 3000) / 100.0 - 15, (rand() % 3000) / 100.0 - 15})
+  : position({(int)(rand() % fb.window->buffer.width), (int)(rand() % fb.window->buffer.height)}),
+    speed({rand() % 31 - 15, rand() % 31 - 15})
 {
   unsigned int cols[4] = {RED, GREEN, BLUE, TEAL};
   int cnt = fb.window->buffer.width / 4;
@@ -19,7 +19,7 @@ BouncerBase::BouncerBase(const Flashback &fb,
 {
   size.x = 50;
   size.y = fb.window->buffer.height;
-  position.x = (c + 1.0) / 4.0 * fb.window->buffer.width;
+  position.x = (c + 1) * fb.window->buffer.width / 4;
   position.y = 0;
   speed.x = speed.y = 0;
   color = col;

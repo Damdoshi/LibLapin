@@ -24,6 +24,7 @@ void		network::Peer::SetProtocol(Protocol		_protocol,
 
 void		network::Peer::SetProtocol(ProtoSpec const	&spec)
 {
-  SetProtocol(spec.protocol, spec.size, spec.terminator, spec.timeout, spec.resend);
+  protocol = spec;
+  protocol.pcol_set = true;
 }
 

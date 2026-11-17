@@ -5,44 +5,46 @@
 //
 // Bibliothèque Lapin
 
-#include		"lapin_private.h"
-#include		"private/network/reliable_udp.hpp"
+#include "lapin_private.h"
+#include "private/network/reliable_udp.hpp"
 
-void			Network::MoveWriteRequest(void)
+void Network::MoveWriteRequest(void)
 {
-  std::map<Info, Peer>::iterator itp;
-  std::set<Descriptor*>::iterator itd;
-  double		now = bunny_get_time() / 1e9;
-
-  for (itp = peers.begin(); itp != peers.end(); ++itp)
+  const double now = bunny_get_time() / 1e9;
+  for (auto &desc : descriptors)
+    if (desc.active && desc.doomed && desc.inqueue.empty() && desc.outqueue.empty())
+      {
+        bool pending = false;
+        for (const auto *peer : desc.associated_peers)
+          pending = pending || peer->queued_messages != 0;
+        if (!pending) desc.Close();
+      }
+  for (auto &desc : descriptors)
+    if (desc.active && desc.connecting && now - desc.connect_started >=
+        (desc.protocol.timeout > 0 ? desc.protocol.timeout / 1000.0 : 10.0))
+      {
+        desc.inqueue.emplace_back(BCT_SENDTO_ERROR, ETIMEDOUT);
+        desc.inqueue.back().info = desc.info;
+        desc.Close(ETIMEDOUT);
+      }
+  for (auto &entry : peers)
     {
-      bool		fnd = false;
-
-      // Le pair est il deja pris en charge?
-      for (itd = itp->second.descriptors.begin(); itd != itp->second.descriptors.end(); ++itd)
-	if ((*itd)->IsWritingFor(itp->second.info))
-	  {
-	    fnd = true;
-	    break ;
-	  }
-
-      if (itp->second.protocol.protocol == BP_UDP_RELIABLE)
-	{
-	  itp->second.ReliableUdpTick(now);
-	  while (itp->second.outqueue.size() && itp->second.rudp_pending.size() < network::RUDP_SEND_WINDOW)
-	    if (!itp->second.TransfertWriteRequest())
-	      break;
-	  continue;
-	}
-
-      // Le pair a t il quelque chose a ecrire?
-      if (0 == itp->second)
-	continue ;
-
-      // Personne ne gère son paquet, on l'ajoute
-      // => Peer::Write écrit dans l'un de ses descripteurs associés <=
-      // Si cela echoue, on re essayera, comme ca
-      if (!fnd)
-	itp->second.TransfertWriteRequest();
+      auto &peer = entry.second;
+      if (peer.failed) continue;
+      if (peer.protocol.protocol == BP_UDP_RELIABLE)
+        {
+          peer.ReliableUdpTick(now);
+          while (!peer.failed && !peer.outqueue.empty() &&
+                 peer.rudp_pending.size() < network::RUDP_SEND_WINDOW)
+            if (!peer.TransfertWriteRequest()) break;
+        }
+      else if (!peer.outqueue.empty())
+        {
+          bool sending = false;
+          for (auto *desc : peer.descriptors)
+            if (desc->IsWritingFor(peer.info)) { sending = true; break; }
+          if (!sending) peer.TransfertWriteRequest();
+        }
     }
+  for (auto &desc : descriptors) desc.ArmWrite(now);
 }
