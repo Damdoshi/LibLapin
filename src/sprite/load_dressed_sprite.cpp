@@ -113,7 +113,7 @@ t_bunny_dressed_sprite	*_bunny_read_dressed_sprite(t_bunny_configuration	*config
   // ALLOCATE BASIC SPRITE
   struct bunny_dressed_sprite *sprite;
 
-  if ((sprite = new (std::nothrow) bunny_dressed_sprite) == NULL)
+  if ((sprite = new (std::nothrow) bunny_dressed_sprite{}) == NULL)
     return (NULL);
   sprite->sprite = NULL;
   if (_bunny_fill_sprite((t_bunny_sprite*)sprite, config, file) == NULL)

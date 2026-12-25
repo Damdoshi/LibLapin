@@ -185,10 +185,10 @@ t_bunny_window		*bunny_start_style(unsigned int		width,
   if (style & ANTIALIASING)
     {
       settings.antiAliasingLevel = 2;
-      win->window->create(sf::VideoMode({width, height}, 32), {win->window_name}, (uint32_t)(style & ~ANTIALIASING), (style & FULLSCREEN) ? sf::State::Fullscreen : sf::State::Windowed, settings);
+      win->window->create(sf::VideoMode({width, height}, 32), {win->window_name}, (uint32_t)(style & ~(ANTIALIASING | FULLSCREEN)), (style & FULLSCREEN) ? sf::State::Fullscreen : sf::State::Windowed, settings);
     }
   else
-    win->window->create(sf::VideoMode({width, height}, 32), {win->window_name}, style);
+    win->window->create(sf::VideoMode({width, height}, 32), {win->window_name}, (uint32_t)(style & ~FULLSCREEN), (style & FULLSCREEN) ? sf::State::Fullscreen : sf::State::Windowed, settings);
   win->type = WINDOW;
   win->width = width;
   win->height = height;
