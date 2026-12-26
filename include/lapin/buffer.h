@@ -60,7 +60,7 @@
  * @see t_bunny_buffer, t_bunny_extended_data
  */
 # ifndef			BUNNY_EXTENDED_DATA_LENGTH
-#  define			BUNNY_EXTENDED_DATA_LENGTH		4
+#  define			BUNNY_EXTENDED_DATA_LENGTH		8
 # endif
 
 

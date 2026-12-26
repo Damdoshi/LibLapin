@@ -1,9 +1,9 @@
 #################################################################################
 
  ###############################################################################
- ## Jason Brillante "Damdoshi"                  Hanged Bunny Studio 2014-2025 ##
- ## Pentacle Technologie 2008-2025                           EFRITS 2022-2025 ##
- ## "libmy" V9.14                                                             ##
+ ## Jason Brillante "Damdoshi"                  Hanged Bunny Studio 2014-2027 ##
+ ## Pentacle Technologie 2008-2027                           EFRITS 2022-2027 ##
+ ## "libmy" V9.15                                                             ##
  ##                                                                           ##
  ## ------------------------------------------------------------------------- ##
  ## ------------------------------------ ---   -   --- ---- --  --   - --- -- ##
@@ -23,16 +23,17 @@
 #################################################################################
 
   NAME		=	lapin
-  PRODSO	=	lib$(NAME).so
-  PRODA		=	lib$(NAME).a
-  DBGSO		=	lib$(NAME)-dbg.so
-  DBGA		=	lib$(NAME)-dbg.a
-  TSTA		=	lib$(NAME)-test.a
+  OUTPUT_DIR	?=
+  PRODSO	=	$(OUTPUT_DIR)lib$(NAME).so
+  PRODA		=	$(OUTPUT_DIR)lib$(NAME).a
+  DBGSO		=	$(OUTPUT_DIR)lib$(NAME)-dbg.so
+  DBGA		=	$(OUTPUT_DIR)lib$(NAME)-dbg.a
+  TSTA		=	$(OUTPUT_DIR)lib$(NAME)-test.a
 
   TITLE		=	"LIBLAPIN - BUNNY LIBRARY"
   LAPINOPTS	=	-DBUNNY_COMPILATION					\
 			-DBUNNY_ALLOCATOR_DEACTIVATED				\
-			-DBUNNY_EXTENDED_DATA_LENGTH=4
+			-DBUNNY_EXTENDED_DATA_LENGTH=8
 
 #################################################################################
 ## Building details                                                            ##
